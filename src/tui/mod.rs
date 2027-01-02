@@ -832,6 +832,7 @@ impl App {
             posture: self.deps.sandbox_posture.clone(),
             ssh_forwarding: self.deps.sandbox.forwards_ssh_agent(),
             keyring_forwarding: self.deps.sandbox.forwards_keyring(),
+            network_shared: self.deps.sandbox.share_net(),
             ssh_key_warning: self.deps.sandbox.ssh_key_hiding_warning().cloned(),
             git_hook_warning: self.deps.sandbox.git_hook_warning(),
             git_branch: trust_panel::read_git_branch(&self.deps.workspace),

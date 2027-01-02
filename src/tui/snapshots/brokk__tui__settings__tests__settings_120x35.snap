@@ -24,6 +24,7 @@ expression: text
                 │  add env                 Enter an env var name (never its value) · Del removes       │                
                 │  SSH agent               off · sandbox cannot reach agent keys                       │                
                 │  keyring                 off · sandbox cannot reach keyring                          │                
+                │  network                 on · sandbox shares the host network                        │                
                 │── Features ──                                                                        │                
                 │  skills                  enabled                                                     │                
                 │  AGENTS.md               enabled · read at startup                                   │                
@@ -32,7 +33,6 @@ expression: text
                 │── Approval ──                                                                        │                
                 │  auto-approve mcp list   on · mcp list/describe skip confirmation                    │                
                 │  auto-approve subagents  on · subagent spawn skips confirmation                      │                
-                │  browser open and MCP calls always ask from the sandbox                              │                
                 │↑/↓ move   Enter edit/toggle   Del remove row   Ctrl+S save   Esc cancel              │                
                 │  🔒  keys stay in env vars — never stored in config.toml                              │                
                 ╰──────────────────────────────────────────────────────────────────────────────────────╯

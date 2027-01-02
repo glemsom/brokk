@@ -113,6 +113,7 @@ forward_keyring = false
 # keyring_bus_address = "unix:path=/run/user/1000/bus"
 shadow_ssh_config = true
 hide_ssh_keys = true      # shadow ~/.ssh so private keys are unreadable in the sandbox
+# network = true           # false gives the sandbox a network namespace with no route
 
 [terminal]
 notifications = true
@@ -550,7 +551,12 @@ fixed base environment plus explicitly allowlisted names
 (`sandbox.env_allowlist`, editable as names only in the settings overlay;
 values stay on the host and absent host variables are skipped); Brokk's
 provider API keys and arbitrary host environment variables are not inherited.
-Network access is shared/unfiltered (`--share-net`).
+Network access is shared/unfiltered (`--share-net`) unless
+`sandbox.network = false`, which omits `--share-net` and leaves the sandbox in a
+fresh network namespace with no route. That is a kill switch, not an egress
+policy: it permits or denies all traffic, with no allowlist, because the sandbox
+holds no `CAP_NET_ADMIN` and cannot run netfilter rules of its own. `devbox`,
+cargo, and `git fetch` need outbound access, so the default is on.
 
 Bubblewrap mounts one shared scratch tree at `/tmp` backed by the main session's
 `tmp/` directory. It persists across turns, rebuilds, and subagents, so `/tmp`

@@ -12,6 +12,7 @@ fn info(posture: &str) -> TrustInfo {
         posture: posture.to_string(),
         ssh_forwarding: false,
         keyring_forwarding: false,
+        network_shared: true,
         ssh_key_warning: None,
         git_hook_warning: None,
         git_branch: "main".to_string(),
@@ -192,6 +193,19 @@ fn posture_wording_never_claims_network_filtering() {
             .network_line()
             .to_lowercase()
             .contains("shared / unfiltered"));
+    }
+}
+
+#[test]
+fn posture_wording_follows_the_network_setting_off() {
+    for posture in ["bubblewrap", "unsafe"] {
+        let mut info = info(posture);
+        info.network_shared = false;
+        // The rail must not keep assuring unfiltered egress once the sandbox
+        // has no route; a false assurance is worse than a silent gap.
+        assert!(info.network_line().contains("off"));
+        assert!(!info.network_line().contains("unfiltered"));
+        assert!(!info.posture_description().contains("shared / unfiltered"));
     }
 }
 

@@ -4140,12 +4140,14 @@ cannot cover it.
   user/tool/assistant/fetched content is ordinary untrusted text. The
   security rules are operational, not moral: the asymmetry is stated as fact —
   writes are confined to the rendered `write_scope` paths, reads are not, and
-  nothing in the prompt blocks network access, since `share_net` is hardcoded
-  true and bwrap is passed `--share-net` — because a "never exfiltrate on-disk
-  secrets" appeal has no detectable trigger and no mechanical backstop behind
-  it once egress is allowed. The loaded-skill instruction describes a skill
-  contract as advisory project configuration (tier 2), not authoritative and
-  not data-only.
+  the network sentence is rendered from the live `share_net` rather than
+  asserted, so the prompt cannot keep claiming unfiltered egress once
+  `sandbox.network = false` drops `--share-net`. The default posture still
+  allows egress — with the setting on, the prompt says so plainly rather than
+  appealing to "never exfiltrate on-disk secrets", because such an appeal has
+  no detectable trigger and no mechanical backstop behind it. The loaded-skill
+  instruction describes a skill contract as advisory project configuration
+  (tier 2), not authoritative and not data-only.
 
   Rendering is single-pass over the template: `render` substitutes known
   `{{placeholder}}` tokens left-to-right so replacement text is never

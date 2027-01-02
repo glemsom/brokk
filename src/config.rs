@@ -270,6 +270,16 @@ pub struct SandboxConfig {
     /// private keys are unreachable. On by default; the unsafe posture ignores
     /// it. See the SSH key hiding section of `docs/architecture.md`.
     pub hide_ssh_keys: bool,
+    /// Whether sandboxed commands keep the host network namespace.
+    ///
+    /// On by default, so a first session behaves as before: `devbox`, cargo,
+    /// and `git fetch` need outbound access. When `false`, `--share-net` is
+    /// omitted and `--unshare-all` leaves the sandbox in a fresh network
+    /// namespace with no route, so `connect()` fails with ENETUNREACH. This is
+    /// a kill switch, not an egress policy: it permits or denies *all* traffic,
+    /// with no allowlist, because the sandbox holds no `CAP_NET_ADMIN` and
+    /// cannot run netfilter rules of its own.
+    pub network: bool,
 }
 
 impl Default for SandboxConfig {
@@ -283,6 +293,7 @@ impl Default for SandboxConfig {
             keyring_bus_address: None,
             shadow_ssh_config: true,
             hide_ssh_keys: true,
+            network: true,
         }
     }
 }

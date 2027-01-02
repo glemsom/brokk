@@ -38,6 +38,24 @@ pub const MAX_WORKSPACE_CHARS: usize = 512;
 /// Maximum displayed characters for the untrusted git branch name.
 pub const MAX_GIT_BRANCH_CHARS: usize = 256;
 
+/// The rendered network sentence for the system prompt's Security section.
+///
+/// Both branches are load-bearing: with the setting off, the model must be told
+/// egress is denied so it does not plan around fetching, and with it on, the
+/// prompt must not imply a filter that does not exist.
+fn network_scope(share_net: bool) -> String {
+    if share_net {
+        "Network access is not filtered: sandboxed commands can reach any host \
+         your machine can reach."
+            .to_string()
+    } else {
+        "Network access is denied: the sandbox has its own network namespace with \
+         no route, so outbound connections fail. Do not plan a task around fetching \
+         or pushing."
+            .to_string()
+    }
+}
+
 /// The values injected into [`TEMPLATE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptContext {
@@ -45,6 +63,10 @@ pub struct PromptContext {
     pub git_branch: String,
     pub writable_paths: String,
     pub write_scope: String,
+    /// Network posture sentence, derived from the live sandbox rather than
+    /// asserted, so turning the setting off cannot leave the prompt claiming
+    /// egress is open.
+    pub network_scope: String,
 }
 
 impl PromptContext {
@@ -76,6 +98,7 @@ impl PromptContext {
             git_branch: git_branch.into(),
             writable_paths: sandbox.describe_paths(),
             write_scope,
+            network_scope: network_scope(sandbox.share_net()),
         }
     }
 }
@@ -164,6 +187,7 @@ pub fn render(context: &PromptContext) -> String {
             ("git_branch", git_branch.as_str()),
             ("writable_paths", context.writable_paths.as_str()),
             ("write_scope", context.write_scope.as_str()),
+            ("network_scope", context.network_scope.as_str()),
         ],
     )
 }
@@ -301,6 +325,7 @@ mod tests {
             writable_paths: writable.describe(),
             write_scope: "Workspace and the paths above are writable; host root is read-only."
                 .to_string(),
+            network_scope: network_scope(true),
         }
     }
 

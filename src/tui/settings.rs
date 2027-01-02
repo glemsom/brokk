@@ -62,6 +62,8 @@ pub enum Target {
     ForwardSshAgent,
     /// Forward the host session bus keyring through the scoped proxy.
     ForwardKeyring,
+    /// Keep the host network namespace inside the sandbox.
+    SandboxNetwork,
     SkillsEnabled,
     /// `AGENTS.md` project-instruction toggle.
     InstructionsEnabled,
@@ -180,6 +182,7 @@ impl SettingsPane {
             Target::AddEnv,
             Target::ForwardSshAgent,
             Target::ForwardKeyring,
+            Target::SandboxNetwork,
             Target::SkillsEnabled,
             Target::InstructionsEnabled,
             Target::Notifications,
@@ -323,6 +326,10 @@ impl SettingsPane {
                 self.config.sandbox.forward_keyring = !self.config.sandbox.forward_keyring;
                 self.error = None;
             }
+            Target::SandboxNetwork => {
+                self.config.sandbox.network = !self.config.sandbox.network;
+                self.error = None;
+            }
             Target::SkillsEnabled => {
                 self.config.skills.enabled = !self.config.skills.enabled;
                 self.error = None;
@@ -380,6 +387,7 @@ impl SettingsPane {
             | Target::ReasoningEffort
             | Target::ForwardSshAgent
             | Target::ForwardKeyring
+            | Target::SandboxNetwork
             | Target::SkillsEnabled
             | Target::InstructionsEnabled
             | Target::Notifications
@@ -1088,6 +1096,16 @@ impl SettingsPane {
                 "forwarded · Secret Service secrets readable".to_string()
             } else {
                 "off · sandbox cannot reach keyring".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
+            Target::SandboxNetwork,
+            "network",
+            if self.config.sandbox.network {
+                "on · sandbox shares the host network".to_string()
+            } else {
+                "off · sandbox has no route (kills fetch, clone, push)".to_string()
             },
             false,
         ));

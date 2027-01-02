@@ -4189,3 +4189,54 @@ async fn real_bwrap_socket_override_is_reachable_while_private_state_stays_maske
         "host listener never accepted overridden socket connection"
     );
 }
+
+#[test]
+fn network_is_shared_by_default_and_opt_out_omits_share_net() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture.config.sandbox.network,
+        "the default must preserve today's behavior: devbox, cargo, and git \
+         fetch all need outbound access"
+    );
+    let on = fixture.sandbox(Posture::Bubblewrap);
+    assert!(on.share_net());
+    assert!(
+        on.argv("true").iter().any(|arg| arg == "--share-net"),
+        "argv: {:?}",
+        on.argv("true")
+    );
+
+    let mut fixture = Fixture::new();
+    fixture.config.sandbox.network = false;
+    let off = fixture.sandbox(Posture::Bubblewrap);
+    assert!(!off.share_net());
+    let argv = off.argv("true");
+    // Dropping --share-net is the whole mechanism: --unshare-all already
+    // creates the namespace, so the sandbox is left with no route.
+    assert!(
+        !argv.iter().any(|arg| arg == "--share-net"),
+        "argv: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|arg| arg == "--unshare-all"),
+        "argv: {argv:?}"
+    );
+}
+
+#[test]
+fn network_setting_is_ignored_by_the_unsafe_posture() {
+    let mut fixture = Fixture::new();
+    fixture.config.sandbox.network = false;
+    let sandbox = fixture.sandbox(Posture::Unsafe);
+    // The unsafe posture makes no binds and inherits the host environment, so
+    // there is no sandbox whose network could be isolated.
+    assert!(sandbox.share_net());
+    assert!(
+        !sandbox
+            .argv("true")
+            .iter()
+            .any(|arg| arg == "--unshare-all"),
+        "argv: {:?}",
+        sandbox.argv("true")
+    );
+}

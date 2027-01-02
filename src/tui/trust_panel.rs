@@ -176,6 +176,10 @@ pub struct TrustInfo {
     pub ssh_forwarding: bool,
     /// Whether the live sandbox exposes the scoped host keyring proxy.
     pub keyring_forwarding: bool,
+    /// Whether the live sandbox keeps the host network namespace. Derived from
+    /// the running [`crate::sandbox::Sandbox`] on each read, so the rail cannot
+    /// claim unfiltered egress once the network setting is off.
+    pub network_shared: bool,
     /// Why requested SSH key hiding was bypassed for the live sandbox.
     pub ssh_key_warning: Option<SshKeyHidingWarning>,
     /// Hook-machinery change observed during a sandboxed command.
@@ -230,19 +234,31 @@ impl TrustInfo {
 
     /// The posture description; network wording is shared/unfiltered, matching
     /// the `--share-net` sandbox. Keyring forwarding is named only when active.
-    pub fn posture_description(&self) -> &'static str {
+    pub fn posture_description(&self) -> String {
+        let network = self.network_line();
         if !self.is_sandboxed() {
-            return "bash runs with your privileges and full filesystem access. Network: shared / unfiltered.";
+            return format!(
+                "bash runs with your privileges and full filesystem access. {network}."
+            );
         }
-        if self.keyring_forwarding {
-            "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered. Keyring: Secret Service proxied."
+        let keyring = if self.keyring_forwarding {
+            " Keyring: Secret Service proxied."
         } else {
-            "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered."
-        }
+            ""
+        };
+        format!("Filesystem: workspace + /tmp scratch writable. {network}.{keyring}")
     }
 
-    pub fn network_line(&self) -> &'static str {
-        "Network: shared / unfiltered"
+    /// The rail's network sentence. `shared / unfiltered` is the claim the
+    /// sandbox makes only while `--share-net` is passed; with the network
+    /// setting off the namespace has no route and saying otherwise would be a
+    /// false assurance to a user reading the rail.
+    pub fn network_line(&self) -> String {
+        if self.network_shared {
+            "Network: shared / unfiltered".to_string()
+        } else {
+            "Network: off / no route".to_string()
+        }
     }
 
     pub fn writable_summary(&self) -> String {

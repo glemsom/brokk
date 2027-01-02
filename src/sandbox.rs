@@ -625,7 +625,10 @@ impl Sandbox {
             &xdg_env,
             ssh_dir.as_deref(),
         );
-        let share_net = true;
+        // Off switches to a fresh network namespace with no route. The unsafe
+        // posture keeps the host namespace either way: it has no binds and
+        // inherits the host environment, so there is no sandbox to isolate.
+        let share_net = !matches!(posture, Posture::Bubblewrap) || config.sandbox.network;
 
         // Fail-closed: a NUL byte has no argv encoding, so bwrap would stop
         // reading at it and the child would silently lose the rest of the
