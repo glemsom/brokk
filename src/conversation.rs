@@ -1,4 +1,4 @@
-//! See `docs/architecture.md` (conversation.rs contract).
+//! See `docs/architecture/core-types.md` (conversation.rs contract).
 
 use crate::provider::{ChatMessage, ImagePart, Role, ToolCall};
 

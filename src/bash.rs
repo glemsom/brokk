@@ -1,6 +1,6 @@
 //! `bash` tool schema, execution, and output capture.
 //!
-//! Contract: `docs/architecture.md` — bash.rs section (capture, inline cap,
+//! Contract: `docs/architecture/sandbox.md` — bash.rs section (capture, inline cap,
 //! pointer format, exit codes).
 //!
 //! Every call runs through [`Sandbox::command`], so cwd and the environment

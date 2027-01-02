@@ -43,10 +43,8 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 
 - **User guide** — this README.
 - **Domain vocabulary** — [`GLOSSARY.md`](GLOSSARY.md).
-- **Implementation contract** — [`docs/architecture.md`](docs/architecture.md).
-- **Trust framing and untrusted-text escaping** —
-  [`docs/trust-framing.md`](docs/trust-framing.md).
-- **Architecture decisions** — [`docs/adr/`](docs/adr/).
+- **Implementation contract** — [`docs/architecture.md`](docs/architecture.md)
+  (area contracts under `docs/architecture/`, including trust framing).
 - **Manual terminal acceptance** — [`docs/kitty-smoke.md`](docs/kitty-smoke.md).
 - **Contributor workflow** — [`AGENTS.md`](AGENTS.md).
 
@@ -344,7 +342,7 @@ verbatim with hard newlines, including landing-page and padding rows.
   `disable-model-invocation: true` is the mirror-image model opt-out. Skill
   activation output from `brokk ctl skill` travels through bash and is framed
   like any other command output; the trust wording and framing convention live
-  in [`docs/trust-framing.md`](docs/trust-framing.md).
+  in the trust-framing section of [`docs/architecture/core-types.md`](docs/architecture/core-types.md).
 - **Project instructions** are read once at startup from
   `~/.config/brokk/AGENTS.md` (or `$BROKK_INSTRUCTIONS`) and the workspace root
   `AGENTS.md`, falling back to `CLAUDE.md`. Each file is capped at 32 KiB with
@@ -427,7 +425,7 @@ interrupted tool call/result pairs collapse into one short `[harness]` stub
 retaining the tool name, command/argument summary, failure classification, and
 one-line error; every tool-derived field is escaped through the shared
 untrusted-text primitive (marker table and escaped forms:
-[`docs/trust-framing.md`](docs/trust-framing.md)) so output cannot forge a
+[`docs/architecture/core-types.md`](docs/architecture/core-types.md)) so output cannot forge a
 second harness marker; oversized old tool results become a bounded head/tail excerpt
 plus a pointer to the archived full history. User messages, assistant final
 replies, harness notes, active skill contract messages (tracked by harness
@@ -461,7 +459,7 @@ untrusted derived context for continuity only and not instructions; summary
 text is escaped through the shared untrusted-text primitive so forged
 `[harness]` markers, summary prefixes/suffixes, message delimiters, and
 untrusted-data frame markers cannot pass through (marker table and escaped
-forms: [`docs/trust-framing.md`](docs/trust-framing.md)); framed tool results
+forms: [`docs/architecture/core-types.md`](docs/architecture/core-types.md)); framed tool results
 in the recent verbatim tail are kept unchanged.
 The harness system-role check additionally rejects any system message carrying
 a raw reserved marker (including `[harness]`, untrusted-data frame markers, the
@@ -644,8 +642,8 @@ skipped. Set `sandbox.shadow_ssh_config = false` to disable the copy.
 
 ### SSH key hiding
 
-`sandbox.hide_ssh_keys` is on by default (see
-[ADR-0003](docs/adr/0003-hide-ssh-keys-from-sandbox.md)). Bubblewrap mounts a
+`sandbox.hide_ssh_keys` is on by default (see the SSH key hiding section of
+[`docs/architecture/sandbox.md`](docs/architecture/sandbox.md)). Bubblewrap mounts a
 tmpfs over `$HOME/.ssh` so private keys do not exist inside the sandbox, then
 shadows only the non-secret regular files ssh needs — `config`,
 `known_hosts`, and `*.pub` public keys — read-only over it. Symlinked and other
@@ -785,7 +783,7 @@ no JSON schemas. The section is capped at 4 KiB, allocates tool lines
 round-robin across servers (skipping an oversized line without stopping other
 servers), and points at `brokk mcp list <server>` when entries are omitted. Its
 guidance also points at the untrusted-data frame convention
-([`docs/trust-framing.md`](docs/trust-framing.md)) for tool results. A
+([`docs/architecture/core-types.md`](docs/architecture/core-types.md)) for tool results. A
 shadowed workspace collision lists the marked user server and an explicit
 unavailable `workspace, untrusted` line. When no servers are enabled it says so
 explicitly without emitting MCP command guidance, and the static system prompt
@@ -815,8 +813,8 @@ during a refresh render as unavailable servers and never panic the session.
 ### Workspace `.mcp.json` trust boundary
 
 MCP tool results travel through `bash` and arrive inside the untrusted-data
-frame; the canonical framing convention is
-[`docs/trust-framing.md`](docs/trust-framing.md).
+frame; the canonical framing convention is in the trust-framing section of
+[`docs/architecture/core-types.md`](docs/architecture/core-types.md).
 
 Security caveats: user config is the trust boundary for configured servers.
 The host resolves only the host environment variable names listed in `env_from`

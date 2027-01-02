@@ -1,7 +1,7 @@
 //! Turn engine: turn driving, post-round bookkeeping, and tool execution.
 //!
 //! Context-maintenance orchestration lives in `maintenance.rs`; this module
-//! supplies its runtime host adapter. See `docs/architecture.md` (turn.rs
+//! supplies its runtime host adapter. See `docs/architecture/runtime.md` (turn.rs
 //! contract).
 
 use std::sync::{Arc, Mutex};

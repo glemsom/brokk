@@ -1,6 +1,6 @@
 //! Input ownership and the single command seam.
 //!
-//! See `docs/architecture.md` for the shared contract.
+//! See `docs/architecture/tui.md` for the shared contract.
 
 use std::time::{Duration, Instant};
 

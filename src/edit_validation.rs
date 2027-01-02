@@ -1,4 +1,4 @@
-//! See `docs/architecture.md` (edit_validation.rs contract).
+//! See `docs/architecture/core-types.md` (edit_validation.rs contract).
 
 use crate::compaction::SUMMARY_PREFIX;
 use crate::meter::HARNESS_PREFIX;

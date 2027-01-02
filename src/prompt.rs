@@ -24,7 +24,7 @@
 //! What the prompt does carry is mechanism: how to load a skill, and the
 //! intent-to-capability cue for the host escape hatches. Names and signatures
 //! stay in the catalog and in `brokk ctl --list` so there is no second
-//! inventory to drift; see `docs/adr/0001-builtin-skills.md`.
+//! inventory to drift; the builtin-skills contract lives in `docs/architecture/ctl-mcp-prompt.md` (prompt and skills).
 
 use std::path::Path;
 

@@ -2,7 +2,7 @@
 //! call, records its transcript events, appends its result to the working
 //! context, and finishes it.
 //!
-//! See `docs/architecture.md` (tool-record seam).
+//! See `docs/architecture/runtime.md` (tool-record seam).
 
 use std::sync::{Arc, Mutex};
 

@@ -1,6 +1,6 @@
 //! Session discovery, transcript inspection, and tool-call verification.
 //!
-//! See `docs/architecture.md` (`sessions.rs`) for the reader/verifier contract.
+//! See `docs/architecture/core-types.md` (`sessions.rs`) for the reader/verifier contract.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

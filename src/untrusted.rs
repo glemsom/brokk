@@ -1,6 +1,6 @@
 //! Shared escaping for untrusted text embedded in working context.
 //!
-//! See `docs/trust-framing.md` for the canonical marker table and escaped forms.
+//! See `docs/architecture/core-types.md` (untrusted.rs — trust framing) for the canonical marker table and escaped forms.
 
 use crate::meter::HARNESS_PREFIX;
 
@@ -44,7 +44,7 @@ const RESERVED_MARKERS: [&str; 5] = [
 const MESSAGE_DELIMITER: &str = "--- message ";
 
 /// Returns whether `text` contains any raw marker from the canonical reserved
-/// marker table (see `docs/trust-framing.md`), case-insensitively.
+/// marker table (see `docs/architecture/core-types.md` — trust framing), case-insensitively.
 pub fn contains_raw_reserved_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     RESERVED_MARKERS

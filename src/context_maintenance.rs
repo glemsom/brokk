@@ -1,6 +1,6 @@
 //! Pure harness-owned context-maintenance policy, deterministic trim planning,
 //! pass outcome classification, and maintenance-state arithmetic. See
-//! `docs/architecture.md` (context_maintenance.rs contract).
+//! `docs/architecture/core-types.md` (context_maintenance.rs contract).
 
 use serde::{Deserialize, Serialize};
 

@@ -1,7 +1,7 @@
 //! Harness-owned working-context files, owned session/conversation and bound
 //! codec, `ContextSize`-based trim/compaction state effects, and the sealed
 //! maintenance-pass lifecycle with its transaction, outcome settlement, and
-//! backoff persistence. See `docs/architecture.md` (working_context.rs contract).
+//! backoff persistence. See `docs/architecture/core-types.md` (working_context.rs contract).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1077,7 +1077,7 @@ impl WorkingContext {
         }
     }
 
-    /// Loads the persisted working context once; see `docs/architecture.md`
+    /// Loads the persisted working context once; see `docs/architecture/core-types.md`
     /// for the load, validation, and recovery contract.
     pub fn load_initial_if_needed(&mut self, vision: bool) -> ContextLoadOutcome {
         if self.file_hash.is_some() {
@@ -1236,7 +1236,7 @@ impl WorkingContext {
         self.apply_write_outcome(outcome);
     }
 
-    /// Runs one deterministic trim pass; see `docs/architecture.md` for the
+    /// Runs one deterministic trim pass; see `docs/architecture/core-types.md` for the
     /// trim, validation, archive, and reporting contract.
     pub fn trim(
         &mut self,
@@ -1356,7 +1356,7 @@ impl WorkingContext {
         })
     }
 
-    /// See `docs/architecture.md` for the compaction ownership contract.
+    /// See `docs/architecture/core-types.md` for the compaction ownership contract.
     pub fn finish_compaction(
         &mut self,
         job: CompactionJob,

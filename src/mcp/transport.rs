@@ -1,5 +1,5 @@
 //! Transport seam for MCP JSON-RPC messages (stdio and streamable HTTP).
-//! Contract: `docs/architecture.md` — MCP bridge.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — MCP bridge.
 
 use async_trait::async_trait;
 use serde_json::Value;

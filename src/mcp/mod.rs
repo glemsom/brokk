@@ -1,5 +1,5 @@
 //! Host-side MCP bridge behind `brokk mcp` and the escape-hatch socket.
-//! Contract: `docs/architecture.md` — MCP bridge.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — MCP bridge.
 
 pub mod catalog;
 pub mod cli;

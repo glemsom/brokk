@@ -1,5 +1,5 @@
 //! Git hook-machinery snapshots and change warnings.
-//! Contract: `docs/architecture.md` — workspace git hook protection.
+//! Contract: `docs/architecture/sandbox.md` — workspace git hook protection.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};

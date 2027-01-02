@@ -1,5 +1,5 @@
 //! Stdio MCP transport: child process speaking newline-delimited JSON-RPC.
-//! Contract: `docs/architecture.md` — MCP bridge.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — MCP bridge.
 
 use std::collections::BTreeMap;
 use std::path::Path;

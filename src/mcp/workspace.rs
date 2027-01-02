@@ -1,5 +1,5 @@
 //! Untrusted workspace `.mcp.json` loading and validation.
-//! Contract: `docs/architecture.md` — MCP bridge / config.rs.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — MCP bridge; `docs/architecture/core-types.md` (config.rs).
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -1,7 +1,7 @@
 //! Single orchestration interface for automatic, manual, and last-resort
 //! context-maintenance passes: provider summary driving, usage accounting, and
 //! notice/report shaping over the pass lifecycle owned by `WorkingContext`.
-//! See `docs/architecture.md` (context maintenance).
+//! See `docs/architecture/core-types.md` (context maintenance).
 
 use std::sync::Arc;
 

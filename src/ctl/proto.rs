@@ -161,7 +161,7 @@ impl Method {
     }
 
     /// Whether a non-host (sandbox-originated or unclassified) caller needs
-    /// explicit user confirmation for this method; see `docs/architecture.md`.
+    /// explicit user confirmation for this method; see `docs/architecture/ctl-mcp-prompt.md` (ctl and subagents).
     pub fn requires_confirmation_from_non_host(self) -> bool {
         match self {
             Self::OpenInBrowser

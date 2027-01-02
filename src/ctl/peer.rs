@@ -1,5 +1,5 @@
 //! Kernel-backed control-plane caller identification and observation.
-//! Contract: `docs/architecture.md` — ctl and subagents.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — ctl and subagents.
 
 use std::fmt;
 use std::os::unix::fs::MetadataExt;

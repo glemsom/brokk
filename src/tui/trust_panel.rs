@@ -1,5 +1,5 @@
 //! Right-rail trust panel: telemetry, posture, provenance, instructions, MCP servers, skills, face.
-//! Contract: `docs/architecture.md` — tui/trust panel and visual contract.
+//! Contract: `docs/architecture/tui.md` — tui/trust panel; `docs/architecture/visual-contract.md` (visual contract).
 
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};

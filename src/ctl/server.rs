@@ -1,5 +1,5 @@
 //! Newline-delimited JSON server over the session Unix control socket.
-//! Contract: `docs/architecture.md` — ctl and subagents.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — ctl and subagents.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

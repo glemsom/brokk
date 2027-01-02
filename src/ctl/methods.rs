@@ -1,5 +1,5 @@
 //! Escape-hatch method handlers and the `CtlHandler` seam.
-//! Contract: `docs/architecture.md` — ctl and subagents.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — ctl and subagents.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};

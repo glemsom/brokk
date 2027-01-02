@@ -1,7 +1,7 @@
 //! Per-tab transcript session state and its read-only render snapshot.
 //!
 //! Ownership, snapshot contract, and revision rules live in
-//! `docs/architecture.md#tab-session`. Shell, rendering, mission control, and
+//! `docs/architecture/runtime.md` (Tab session). Shell, rendering, mission control, and
 //! overlays mutate through [`TabSession`] and read through
 //! [`TabSessionSnapshot`].
 

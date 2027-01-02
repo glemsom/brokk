@@ -1,5 +1,5 @@
 //! Session-lived MCP server manager: resolution, lazy connections, catalog
-//! probing, and list/describe/call projections. Contract: `docs/architecture.md` — MCP bridge.
+//! probing, and list/describe/call projections. Contract: `docs/architecture/ctl-mcp-prompt.md` — MCP bridge.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

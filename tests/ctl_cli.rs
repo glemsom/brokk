@@ -151,7 +151,8 @@ fn list_documents_methods_and_exit_codes() {
 #[test]
 fn the_inventory_never_advertises_notifications() {
     // Notifications are a harness effect (OSC 9), not an LLM method; see
-    // docs/adr/0002-no-notify-method.md.
+    // docs/architecture/ctl-mcp-prompt.md (ctl and subagents) for why the
+    // inventory never advertises a notify method.md.
     for args in [vec!["ctl", "--list"], vec!["ctl", "--help"]] {
         let output = bare_command().args(&args).output().unwrap();
         assert!(output.status.success());

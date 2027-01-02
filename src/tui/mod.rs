@@ -2381,7 +2381,7 @@ async fn event_loop(
 
     loop {
         // `draw_frame` owns synchronized framing and flushes graphics; see
-        // docs/architecture.md ("terminal profile + effects seam").
+        // docs/architecture/tui.md ("terminal profile + effects seam").
         let draw_result = draw_frame(terminal, app, guard.effects_mut());
         draw_result?;
         if app.quit {

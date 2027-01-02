@@ -14,7 +14,7 @@
 //!   clear.
 //! - [`PixelChrome::finish_frame`] then flushes this frame's effects in
 //!   canonical order — the canonical turn-off
-//!   ordering lives in docs/architecture.md ("terminal profile + effects
+//!   ordering lives in docs/architecture/tui.md ("terminal profile + effects
 //!   seam"): enable before placing, emit this frame's teardown deletes,
 //!   then pin the seam to the decision.
 //! - Resize and any other full-screen clear schedule the same
@@ -239,7 +239,7 @@ impl PixelChrome {
     /// [`Self::revalidate_after_draw`], which the event loop runs before
     /// this; callers that draw without an event loop may flush without it.
     pub fn finish_frame(&mut self, effects: &mut effects::Effects) {
-        // Canonical turn-off ordering lives in docs/architecture.md
+        // Canonical turn-off ordering lives in docs/architecture/tui.md
         // ("terminal profile + effects seam"): enable before placing, emit
         // this frame's teardown deletes, then pin the seam to the decision.
         if self.pixel_mode.is_active() {

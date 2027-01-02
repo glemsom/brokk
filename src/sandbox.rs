@@ -1,5 +1,5 @@
 //! Bubblewrap sandbox argv, writable-path set, resource limits, and boot check.
-//! Contract: `docs/architecture.md` — sandbox and resource-limit sections.
+//! Contract: `docs/architecture/sandbox.md` — sandbox and resource-limit sections.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};

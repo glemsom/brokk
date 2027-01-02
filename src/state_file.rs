@@ -1,6 +1,6 @@
 //! Hardened helpers for host-owned session state files.
 //!
-//! See `docs/architecture.md` (session.rs) for the no-follow, regular-target,
+//! See `docs/architecture/core-types.md` (session.rs) for the no-follow, regular-target,
 //! owner-only write contract.
 
 use std::fs::{File, OpenOptions};

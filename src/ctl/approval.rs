@@ -1,5 +1,5 @@
 //! Confirmation gate for host-privileged control-plane methods.
-//! Contract: `docs/architecture.md` — ctl and subagents.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — ctl and subagents.
 
 use std::fmt;
 use std::sync::{Arc, RwLock};

@@ -1,5 +1,5 @@
 //! Skill loading, frontmatter, frozen catalog, and activation payloads.
-//! Contract: `docs/architecture.md` (prompt and skills); untrusted framing: `docs/trust-framing.md`.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` (prompt and skills); untrusted framing: `docs/architecture/core-types.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -80,7 +80,7 @@ impl SkillSource {
     }
 
     /// Trust label carried by the activation payload for this skill source.
-    /// Payload and trust-tier contract: `docs/architecture.md`.
+    /// Payload and trust-tier contract: `docs/architecture/ctl-mcp-prompt.md` (prompt and skills).
     pub fn trust_label(self) -> &'static str {
         match self {
             Self::User => "advisory project configuration",

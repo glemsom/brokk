@@ -2,7 +2,7 @@
 //! [`AgentEvent`], and [`AgentHandle`].
 //!
 //! `AgentRuntime` delegates turn execution and shared runtime state to
-//! `crate::turn`. See `docs/architecture.md` for the agent and turn contracts.
+//! `crate::turn`. See `docs/architecture/runtime.md` for the agent and turn contracts.
 
 use std::sync::Arc;
 

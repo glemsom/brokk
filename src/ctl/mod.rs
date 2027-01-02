@@ -1,6 +1,6 @@
 //! `brokk ctl`: the escape hatch from the sandbox to host-side capabilities.
 //!
-//! Contract: `docs/architecture.md` — ctl and subagents section. [`methods`]
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — ctl and subagents section. [`methods`]
 //! documents how to extend the handler; no transport or CLI changes are
 //! needed to add a product method.
 

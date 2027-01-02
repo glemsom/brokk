@@ -291,7 +291,7 @@ pub struct ProviderRequest {
     pub system: String,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDefinition>,
-    /// Frozen at turn start; see `docs/architecture.md` for wire mapping.
+    /// Frozen at turn start; see `docs/architecture/runtime.md` (provider) for wire mapping.
     pub reasoning_effort: ReasoningEffort,
 }
 

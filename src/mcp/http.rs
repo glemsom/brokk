@@ -1,5 +1,5 @@
 //! Streamable-HTTP MCP transport (JSON/SSE responses, session header, host bearer auth).
-//! Contract: `docs/architecture.md` — MCP bridge.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — MCP bridge.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

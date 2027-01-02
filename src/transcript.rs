@@ -1,6 +1,6 @@
 //! Append-only transcript file: writer, tolerant reader, and turn-resume scan.
 //!
-//! See `docs/architecture.md` (`transcript.rs`) for the contract.
+//! See `docs/architecture/core-types.md` (`transcript.rs`) for the contract.
 
 use std::path::Path;
 

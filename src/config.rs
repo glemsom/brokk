@@ -167,7 +167,7 @@ impl CodecIdentity {
 
 /// Reasoning effort level accepted by `provider.reasoning_effort`.
 ///
-/// Wire mapping lives in `docs/architecture.md`.
+/// Wire mapping lives in `docs/architecture/runtime.md` (provider).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -249,7 +249,7 @@ pub struct SandboxConfig {
     ///
     /// This forwards keyring secrets readable by the user — a broader blast
     /// radius than SSH-agent forwarding's single-signing-oracle scope. See the
-    /// Keyring forwarding section of `docs/architecture.md` for the full
+    /// Keyring forwarding section of `docs/architecture/sandbox.md` for the full
     /// contract and diagnostic note: in sandboxed sessions, `gh` auth
     /// failures/401s usually mean the session bus is unreachable, and
     /// re-running `gh auth login` will not fix it.
@@ -257,18 +257,18 @@ pub struct SandboxConfig {
     /// Optional explicit host `DBUS_SESSION_BUS_ADDRESS` to proxy when
     /// [`SandboxConfig::forward_keyring`] is enabled; `None` by default.
     /// Ignored when forwarding is off. See the Keyring forwarding section of
-    /// `docs/architecture.md`.
+    /// `docs/architecture/sandbox.md`.
     pub keyring_bus_address: Option<String>,
     /// Whether a user-owned shadow copy of the host `/etc/ssh` is bound
     /// read-only into the bubblewrap sandbox, fixing OpenSSH's config
     /// ownership check under the user namespace. On by default; the unsafe
     /// posture ignores it (the host `/etc/ssh` is already usable there).
-    /// See the SSH client config section of `docs/architecture.md`.
+    /// See the SSH client config section of `docs/architecture/sandbox.md`.
     pub shadow_ssh_config: bool,
     /// Whether `$HOME/.ssh` is covered by a tmpfs inside the sandbox, with
     /// only `config`, `known_hosts`, and `*.pub` re-bound read-only over it, so
     /// private keys are unreachable. On by default; the unsafe posture ignores
-    /// it. See the SSH key hiding section of `docs/architecture.md`.
+    /// it. See the SSH key hiding section of `docs/architecture/sandbox.md`.
     pub hide_ssh_keys: bool,
     /// Whether sandboxed commands keep the host network namespace.
     ///

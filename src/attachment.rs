@@ -1,7 +1,7 @@
 //! Image attachments: validation, normalization, storage, and Kitty
 //! clipboard packets.
 //!
-//! Contract: `docs/architecture.md` — attachment.rs section.
+//! Contract: `docs/architecture/core-types.md` — attachment.rs section.
 
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};

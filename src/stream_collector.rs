@@ -1,4 +1,4 @@
-//! Shared provider-stream consumption; see `docs/architecture.md` for the
+//! Shared provider-stream consumption; see `docs/architecture/runtime.md` for the
 //! contract.
 //!
 //! `cancelled_by_select` records whether the collect loop itself observed

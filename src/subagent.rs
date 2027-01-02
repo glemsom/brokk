@@ -1,6 +1,6 @@
 //! Subagent manager/jobs with per-job session, socket, transcript, shared `/tmp`
 //! mount, and shared host services.
-//! Contract: `docs/architecture.md` — ctl and subagents, MCP bridge.
+//! Contract: `docs/architecture/ctl-mcp-prompt.md` — ctl and subagents, MCP bridge.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -117,7 +117,7 @@ reserved markers cannot be mistaken for harness structure, and inline bash
 command output (including fetched pages, MCP results, and subagent answers) is
 delivered inside the untrusted-data frame so content cannot close its wrapper;
 the canonical marker table, escaped forms, and frame convention are in
-[`docs/trust-framing.md`](docs/trust-framing.md).
+[`docs/architecture/core-types.md`](docs/architecture/core-types.md).
 
 ## Token calibration
 
@@ -150,7 +150,7 @@ corruption; the model never edits it, and the append-only audit transcript
 remains the record of the actual conversation. Host writes reject symlink and
 non-regular targets and create owner-only files; compaction summary messages
 are escaped through the shared untrusted-text primitive (canonical marker table
-and escaped forms in [`docs/trust-framing.md`](docs/trust-framing.md)) and
+and escaped forms in [`docs/architecture/core-types.md`](docs/architecture/core-types.md)) and
 framed as untrusted derived context.
 
 ## Smart zone
@@ -171,7 +171,7 @@ followed by guarded task-focused compaction when needed, with notices and
 append-only audit events. Compaction summary input is budgeted by token
 priority, and its replacement is escaped through the shared untrusted-text
 primitive and framed as untrusted derived context (see
-[`docs/trust-framing.md`](docs/trust-framing.md)). All unanchored arithmetic
+[`docs/architecture/core-types.md`](docs/architecture/core-types.md)). All unanchored arithmetic
 uses token calibration. The model never
 edits its own working context, and the append-only conversation transcript
 remains the truthful record. After a pass that saves less than the
