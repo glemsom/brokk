@@ -433,6 +433,63 @@ fn active_trust_surfaces_ssh_key_hiding_bypass_from_live_sandbox() {
 }
 
 #[test]
+fn active_trust_agrees_with_sandbox_posture_for_descendant_writable_ssh_path() {
+    let (mut deps, _config_path) = deps();
+    let home = tempfile::tempdir().unwrap();
+    let ssh = home.path().join(".ssh");
+    let keys = ssh.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let host_etc_ssh = home.path().join("etc-ssh");
+    std::fs::create_dir_all(&host_etc_ssh).unwrap();
+    let mut host: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    host.insert(
+        std::ffi::OsString::from("HOME"),
+        home.path().as_os_str().to_os_string(),
+    );
+    let mut config = Config::default();
+    config.sandbox.extra_writable_paths.push(keys.clone());
+    let sandbox = crate::sandbox::Sandbox::build_with_test_host(
+        &config,
+        &deps.workspace,
+        deps.session.layout(),
+        crate::sandbox::Posture::Bubblewrap,
+        &std::env::current_exe().unwrap(),
+        &host,
+        &host_etc_ssh,
+        Some(&ssh),
+    )
+    .unwrap();
+    assert!(
+        !sandbox.hides_ssh_keys(),
+        "a writable descendant of ~/.ssh must disable the hiding claim"
+    );
+    assert_eq!(
+        sandbox.ssh_key_hiding_warning(),
+        Some(&crate::sandbox::SshKeyHidingWarning::WritablePath(
+            keys.clone()
+        ))
+    );
+    deps.sandbox = Arc::new(sandbox);
+    let app = App::new(deps);
+
+    let trust = app.active_trust();
+    assert_eq!(
+        trust.ssh_key_warning,
+        Some(crate::sandbox::SshKeyHidingWarning::WritablePath(keys))
+    );
+    assert_eq!(
+        trust.ssh_key_warning.as_ref(),
+        app.deps.sandbox.ssh_key_hiding_warning(),
+        "the trust rail must report the same SSH hiding posture as the live sandbox"
+    );
+    assert!(
+        !app.deps.sandbox.hides_ssh_keys(),
+        "the sandbox must not claim key hiding while the rail shows a bypass"
+    );
+}
+
+#[test]
 fn settings_save_reconfigures_mcp_workspace_resolution_and_refreshes_catalog() {
     let (mut deps, config_path) = deps();
     let workspace = deps.workspace.clone();

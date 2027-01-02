@@ -73,9 +73,9 @@ do not exist inside the bubblewrap sandbox, while `config`, `known_hosts`, and
 because a private key is a credential — possession is identity — and agent
 forwarding is the only path to key material, as a signing oracle that never
 exposes key bytes. `sandbox.hide_ssh_keys` (default `true`) disables it. When
-hiding is requested but cannot apply (a writable path covers `~/.ssh` or host
-`HOME` is unusable), a bypass warning is logged and shown in the trust rail's
-`SSH KEY WARNING` card.
+hiding is requested but cannot apply (a writable path covers `~/.ssh` or lies
+inside it, or host `HOME` is unusable), a bypass warning is logged and shown in
+the trust rail's `SSH KEY WARNING` card.
 
 ## Session layout
 
@@ -98,7 +98,11 @@ security boundary; workspace-origin content stays untrusted repository
 content); and data only (workspace source files, command output, fetched
 pages, MCP results, and other content the model did not write, which is never
 instructions). `[harness]` is a system-role marker only; matching text in
-other roles or fetched content is ordinary untrusted text.
+other roles or fetched content is ordinary untrusted text. Untrusted text
+embedded in working context is escaped through the shared primitive so
+reserved markers cannot be mistaken for harness structure; the canonical
+marker table and escaped forms are in
+[`docs/trust-framing.md`](docs/trust-framing.md).
 
 ## Token calibration
 
@@ -128,7 +132,9 @@ wire format. Brokk writes and reserializes it and recovers it from last-good on
 corruption; the model never edits it, and the append-only audit transcript
 remains the record of the actual conversation. Host writes reject symlink and
 non-regular targets and create owner-only files; compaction summary messages
-are escaped and framed as untrusted derived context.
+are escaped through the shared untrusted-text primitive (canonical marker table
+and escaped forms in [`docs/trust-framing.md`](docs/trust-framing.md)) and
+framed as untrusted derived context.
 
 ## Smart zone
 
@@ -144,8 +150,10 @@ Harness-owned upkeep of a runtime's working context: a deterministic trim of
 old failed tool calls and oversized tool results into bounded stubs/excerpts,
 followed by guarded task-focused compaction when needed, with notices and
 append-only audit events. Compaction summary input is budgeted by token
-priority, and its replacement is escaped and framed as untrusted derived
-context. All unanchored arithmetic uses token calibration. The model never
+priority, and its replacement is escaped through the shared untrusted-text
+primitive and framed as untrusted derived context (see
+[`docs/trust-framing.md`](docs/trust-framing.md)). All unanchored arithmetic
+uses token calibration. The model never
 edits its own working context, and the append-only conversation transcript
 remains the truthful record. After a pass that saves less than the
 meaningful-savings floor, or that fails, the runtime backs off and persists its

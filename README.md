@@ -25,10 +25,13 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   sandbox). Enabled servers and compact tool signatures are delivered in the
   initial context message without inlining JSON schemas.
 - **Harness hardening**: host-owned session state writes refuse symlinks and
-  non-regular targets and create owner-only files; compaction summaries are
-  budgeted, escaped, and framed as untrusted derived context; the prompt states
-  explicit trust tiers; provider errors redact credentials; workspace `.mcp.json`
-  and SSH key-hiding bypasses surface explicit warnings.
+  non-regular targets and create owner-only files; untrusted text is escaped
+  through one shared marker-escaping primitive (with a structural edit-validator
+  assertion that system messages cannot carry a forged `[harness]` prefix), and
+  compaction summaries are budgeted, escaped, and framed as untrusted derived
+  context; the prompt states explicit trust tiers; provider errors redact
+  credentials; workspace `.mcp.json` and SSH key-hiding bypasses surface
+  explicit warnings.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
   `.agents/skills/<name>/SKILL.md`.
 
@@ -37,6 +40,8 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **User guide** — this README.
 - **Domain vocabulary** — [`GLOSSARY.md`](GLOSSARY.md).
 - **Implementation contract** — [`docs/architecture.md`](docs/architecture.md).
+- **Trust framing and untrusted-text escaping** —
+  [`docs/trust-framing.md`](docs/trust-framing.md).
 - **Architecture decisions** — [`docs/adr/`](docs/adr/).
 - **Manual terminal acceptance** — [`docs/kitty-smoke.md`](docs/kitty-smoke.md).
 - **Contributor workflow** — [`AGENTS.md`](AGENTS.md).
@@ -245,9 +250,10 @@ servers) in the healthy green accent, while `[W]` marks workspace/repository
 content (`AGENTS.md`/`CLAUDE.md`, workspace skills, and workspace `.mcp.json`
 servers) in the warning amber accent. Workspace content is untrusted
 repository input. When SSH key hiding is requested but bypassed (a writable
-path covers `~/.ssh`, or host `HOME` is unusable), an `SSH KEY WARNING` card
-appears directly below the posture card. CLI listings, JSON output, and the
-model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
+path covers `~/.ssh` or lies inside it, or host `HOME` is unusable), an
+`SSH KEY WARNING` card appears directly below the posture card. CLI listings,
+JSON output, and the model-facing context keep the full-word labels (`user`,
+`workspace, untrusted`).
 
 ### Keyboard shortcuts
 
@@ -414,8 +420,12 @@ truncation and an explicit truncation/omission notice; every maintenance
 trigger uses the same budget. The single replacement summary message is a
 `[harness]` system message that explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions; summary
-text is escaped so forged `[harness]` markers, summary prefixes/suffixes, and
-message delimiters cannot pass through. Refusal-like summaries are rejected
+text is escaped through the shared untrusted-text primitive so forged
+`[harness]` markers, summary prefixes/suffixes, and message delimiters cannot
+pass through (marker table and escaped forms: [`docs/trust-framing.md`](docs/trust-framing.md)).
+The harness system-role check additionally rejects any system message carrying
+a raw `[harness]` marker after its leading prefix, as a named validator
+violation. Refusal-like summaries are rejected
 even when they contain Markdown headings. Active skill/capability contract
 messages from the summarized prefix are carried through structurally and
 verbatim using harness-owned working-context bookkeeping. Compaction output
@@ -548,13 +558,14 @@ skipped. Set `sandbox.shadow_ssh_config = false` to disable the copy.
 `sandbox.hide_ssh_keys` is on by default (see
 [ADR-0003](docs/adr/0003-hide-ssh-keys-from-sandbox.md)). Bubblewrap mounts a
 tmpfs over `$HOME/.ssh` so private keys do not exist inside the sandbox, then
-shadows only the non-secret files ssh needs — `config`, `known_hosts`, and
-`*.pub` public keys — read-only over it. Creating or copying keys must happen
-outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
+shadows only the non-secret regular files ssh needs — `config`,
+`known_hosts`, and `*.pub` public keys — read-only over it. Symlinked and other
+non-regular `~/.ssh` entries are skipped, never copied through. Creating or
+copying keys must happen outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
 false`. If hiding is requested but cannot apply because a configured writable
-path covers `~/.ssh` or host `HOME` is unusable, Brokk logs a warning at
-startup and shows an `SSH KEY WARNING` card in the trust rail instead of
-silently exposing private keys.
+path covers `~/.ssh` or lies inside it, or host `HOME` is unusable, Brokk logs
+a warning at startup and shows an `SSH KEY WARNING` card in the trust rail
+instead of silently exposing private keys.
 
 ### Keyring forwarding
 
