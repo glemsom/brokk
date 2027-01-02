@@ -795,9 +795,10 @@ fn run(cli: Cli) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // Load skills once at startup; the TUI rescans the same loader when the
-    // composer's `/` picker opens. `[skills] enabled = false` keeps the catalog
-    // empty and makes `brokk ctl skill` report unknown names.
+    // Load skills once at startup; the shared loader stays frozen for the
+    // session until the user explicitly refreshes skills. `[skills] enabled =
+    // false` keeps the catalog empty and makes `brokk ctl skill` report unknown
+    // names.
     let mut skill_loader = SkillLoader::new(&workspace);
     skill_loader.set_enabled(config.skills.enabled);
     let skills = Arc::new(RwLock::new(skill_loader));
@@ -905,20 +906,24 @@ fn run(cli: Cli) -> ExitCode {
     let system_prompt = brokk::prompt::system_prompt(&workspace, &sandbox);
     let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
     let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
-    let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
-        provider_factory: provider_factory.clone(),
-        config: config.clone(),
-        workspace: workspace.clone(),
-        parent_session_dir: session.dir().to_path_buf(),
-        posture: sandbox.posture(),
-        instructions: instructions.clone(),
-        skills: skills.clone(),
-        mcp_manager: Some(mcp_manager.clone()),
-        mcp_catalog: mcp_catalog.clone(),
-        handler_factory,
-        event_tx: Some(subagent_tx),
-        session_root: None,
-    }));
+    let control_plane = brokk::ctl::ControlPlaneObserver::new();
+    let manager = Arc::new(
+        SubagentManager::new(SubagentManagerParams {
+            provider_factory: provider_factory.clone(),
+            config: config.clone(),
+            workspace: workspace.clone(),
+            parent_session_dir: session.dir().to_path_buf(),
+            posture: sandbox.posture(),
+            instructions: instructions.clone(),
+            skills: skills.clone(),
+            mcp_manager: Some(mcp_manager.clone()),
+            mcp_catalog: mcp_catalog.clone(),
+            handler_factory,
+            event_tx: Some(subagent_tx),
+            session_root: None,
+        })
+        .with_control_plane(control_plane.clone()),
+    );
     let handler: Arc<dyn CtlHandler> = Arc::new(SubagentCtl::new(base, manager.clone()));
 
     // The escape-hatch server lives on the session socket, which the sandbox
@@ -926,7 +931,7 @@ fn run(cli: Cli) -> ExitCode {
     // sandboxed bash where it is. Start it before the UI owns the terminal.
     let ctl = {
         let _guard = runtime.enter();
-        CtlServer::start(socket_path, handler)
+        CtlServer::start_with_observer(socket_path, handler, control_plane.clone())
     };
     let ctl = match ctl {
         Ok(ctl) => ctl,
@@ -956,6 +961,7 @@ fn run(cli: Cli) -> ExitCode {
         // A launch that reaches the TUI always has an opened session, so the
         // transcript replay runs exactly when `--resume` was passed.
         resume: cli.resume.is_some(),
+        control_plane,
     };
 
     let ui_result = runtime.block_on(tui::run(deps));

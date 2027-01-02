@@ -13,6 +13,7 @@ pub mod dbus_proxy;
 pub mod edit_validation;
 pub mod error;
 pub mod estimator;
+pub mod git_hooks;
 pub mod instructions;
 pub mod logging;
 mod maintenance;

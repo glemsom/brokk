@@ -16,6 +16,11 @@
 //! Symlinked and other non-regular `~/.ssh` entries are skipped, never copied
 //! through.
 //!
+//! Resource limits (`ResourceLimits`) are part of the confinement contract:
+//! process count, per-file size, core dumps, and the session scratch ceiling
+//! are applied by `bash.rs` alongside process-group setup, with the scratch
+//! ceiling enforced host-side across the shared `/tmp` backing directory.
+//!
 //! Writable binds normally shadow a host path with itself; `/tmp` is the one
 //! whose source is elsewhere, the parent session's scratch dir, so short
 //! hardcoded paths and a shared scratch tree work regardless of where the
@@ -28,19 +33,83 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::process::Command;
 
 use crate::config::{Config, SandboxConfig};
 use crate::dbus_proxy::{validate_host_bus_address, DbusProxy, DbusProxyHandle};
 use crate::error::{Error, Result};
+use crate::git_hooks::GitHookWarning;
 use crate::session::SessionLayout;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Hard cap for a model-supplied per-call timeout, in seconds (24 hours).
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/// Maximum number of processes (more precisely, tasks) a sandboxed command's
+/// user may have. Set via `RLIMIT_NPROC` in the child before exec.
+pub const DEFAULT_MAX_PROCESSES: u64 = 4_096;
+
+/// Maximum size of any single file a sandboxed command may write, in bytes.
+/// Set via `RLIMIT_FSIZE` in the child before exec.
+pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum total size of the session scratch directory (the host backing for
+/// the sandbox's shared `/tmp`), in bytes. Enforced by the host while commands
+/// run because the fillable resource is the directory, not one process.
+pub const DEFAULT_SCRATCH_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// One `setrlimit` call applied to a sandboxed child before exec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimit {
+    pub resource: libc::__rlimit_resource_t,
+    pub soft: u64,
+    pub hard: u64,
+}
+
+/// Per-command and session-scratch ceilings applied to sandboxed commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimits {
+    pub max_processes: u64,
+    pub max_file_size_bytes: u64,
+    pub scratch_bytes: u64,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: DEFAULT_MAX_PROCESSES,
+            max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
+            scratch_bytes: DEFAULT_SCRATCH_LIMIT_BYTES,
+        }
+    }
+}
+
+impl ResourceLimits {
+    /// The child `setrlimit` calls, with hard equal to soft so the child cannot
+    /// raise a limit back up after exec.
+    pub fn child_limits(&self) -> Vec<ResourceLimit> {
+        vec![
+            ResourceLimit {
+                resource: libc::RLIMIT_NPROC,
+                soft: self.max_processes,
+                hard: self.max_processes,
+            },
+            ResourceLimit {
+                resource: libc::RLIMIT_FSIZE,
+                soft: self.max_file_size_bytes,
+                hard: self.max_file_size_bytes,
+            },
+            ResourceLimit {
+                resource: libc::RLIMIT_CORE,
+                soft: 0,
+                hard: 0,
+            },
+        ]
+    }
+}
 
 /// Fixed in-sandbox directory holding Brokk's own executable.
 ///
@@ -356,8 +425,16 @@ pub struct Sandbox {
     ssh_dir: Option<PathBuf>,
     /// Why requested SSH key hiding did not apply, when it was bypassed.
     ssh_key_warning: Option<SshKeyHidingWarning>,
+    /// Latest hook-machinery change observed during a sandboxed command.
+    /// Shared across clones so subagents and the live trust rail see the same
+    /// warning.
+    git_hook_warning: Arc<Mutex<Option<GitHookWarning>>>,
     /// Host files re-bound read-only over the tmpfs, in emitted order.
     ssh_shadow_files: Vec<PathBuf>,
+    /// Resource ceilings applied to sandboxed commands and shared scratch.
+    resource_limits: ResourceLimits,
+    /// Concrete `setrlimit` calls for the child setup hook.
+    child_limits: Vec<ResourceLimit>,
     /// Running D-Bus proxy shared by clones for the sandbox's lifetime.
     keyring_proxy: Option<Arc<DbusProxyHandle>>,
 }
@@ -595,6 +672,8 @@ impl Sandbox {
             }
             _ => None,
         };
+        let resource_limits = ResourceLimits::default();
+        let child_limits = resource_limits.child_limits();
         Ok(Self {
             posture,
             layout: layout.clone(),
@@ -613,7 +692,10 @@ impl Sandbox {
             ssh_config_shadow,
             ssh_dir,
             ssh_key_warning,
+            git_hook_warning: Arc::new(Mutex::new(None)),
             ssh_shadow_files,
+            resource_limits,
+            child_limits,
         })
     }
 
@@ -658,6 +740,31 @@ impl Sandbox {
 
     pub fn posture(&self) -> Posture {
         self.posture
+    }
+
+    /// Resource ceilings applied to commands launched through this sandbox.
+    pub fn resource_limits(&self) -> &ResourceLimits {
+        &self.resource_limits
+    }
+
+    /// The concrete child `setrlimit` calls applied before exec.
+    pub fn child_limits(&self) -> &[ResourceLimit] {
+        &self.child_limits
+    }
+
+    /// Returns a copy of this sandbox with different resource ceilings.
+    pub fn with_resource_limits(&self, limits: ResourceLimits) -> Self {
+        let mut sandbox = self.clone();
+        sandbox.child_limits = limits.child_limits();
+        sandbox.resource_limits = limits;
+        sandbox
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_raw_child_limits(&self, limits: Vec<ResourceLimit>) -> Self {
+        let mut sandbox = self.clone();
+        sandbox.child_limits = limits;
+        sandbox
     }
 
     pub fn writable(&self) -> &WritablePaths {
@@ -734,6 +841,23 @@ impl Sandbox {
     /// applied, was disabled, or does not apply to the posture.
     pub fn ssh_key_hiding_warning(&self) -> Option<&SshKeyHidingWarning> {
         self.ssh_key_warning.as_ref()
+    }
+
+    /// Records a hook-machinery change detected after a sandboxed command.
+    pub(crate) fn record_git_hook_warning(&self, warning: GitHookWarning) {
+        let mut guard = self
+            .git_hook_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(warning);
+    }
+
+    /// The most recent hook-machinery change detected for this sandbox.
+    pub fn git_hook_warning(&self) -> Option<GitHookWarning> {
+        self.git_hook_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Whether the sandbox shares the host network.

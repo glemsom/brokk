@@ -9,6 +9,7 @@ pub mod client;
 pub mod compact;
 pub mod longpath;
 pub mod methods;
+pub mod peer;
 pub mod proto;
 pub mod server;
 pub mod skill;
@@ -18,6 +19,9 @@ pub use client::{call, render_result, ClientError};
 pub use compact::{CompactCtl, CompactRequest};
 pub use longpath::{bind_socket, connect_socket, socket_is_live};
 pub use methods::{CtlError, CtlErrorKind, CtlHandler, CtlResult, HostCtl};
+pub use peer::{
+    ControlPlaneCaller, ControlPlaneObserver, ControlPlanePosture, PeerIdentity, PeerOrigin,
+};
 pub use proto::{Method, Request, Response, PROTOCOL_VERSION};
 pub use server::{CtlServer, CtlServerHandle};
 pub use skill::SkillCtl;

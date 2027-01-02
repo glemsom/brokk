@@ -6893,6 +6893,9 @@ async fn manual_compaction_preserves_active_skill_contract_verbatim_through_summ
     ])]));
     runtime.inject_contract_message(contract.to_string());
     runtime.inject_user_message(format!("old filler {}", text_with_tokens(15_000)));
+    runtime.set_skill_catalog(
+        "- deploy — Deploy the app to staging\n- review — Review a change\n".to_string(),
+    );
     runtime.inject_user_message(format!("recent filler {}", text_with_tokens(5_000)));
     let (_, outcome) = run_manual_compaction(&runtime).await;
     assert!(matches!(

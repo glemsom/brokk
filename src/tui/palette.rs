@@ -74,6 +74,12 @@ const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         group: "Session",
+        label: "Refresh skills",
+        shortcut: "/refresh-skills",
+        action: PaletteAction::RefreshSkills,
+    },
+    PaletteEntry {
+        group: "Session",
         label: "Copy conversation",
         shortcut: "whole transcript",
         action: PaletteAction::CopyConversation,

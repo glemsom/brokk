@@ -87,6 +87,7 @@ fn events_for(event: &TranscriptEvent) -> Vec<AgentEvent> {
                 timed_out: false,
                 interrupted: false,
                 elapsed: Duration::from_secs_f64(*elapsed_secs),
+                git_hook_warning: None,
             },
         }],
         TranscriptEvent::SkillInvoked { name, .. } => vec![AgentEvent::Notice(format!(

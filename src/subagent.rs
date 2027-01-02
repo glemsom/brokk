@@ -127,7 +127,7 @@ pub struct SubagentManagerParams {
     /// `AGENTS.md` instruction set used when rendering subagent prompts.
     pub instructions: InstructionSet,
     /// Shared skill loader; each spawn reads the current catalog so newly
-    /// spawned subagents see rescans without restarting.
+    /// spawned subagents see explicit refreshes without restarting.
     pub skills: Arc<std::sync::RwLock<SkillLoader>>,
     /// Shared host MCP manager. When present, each spawn reads its cached
     /// last-probed catalog snapshot so subagents see the current main-session
@@ -202,6 +202,7 @@ impl Job {
 pub struct SubagentManager {
     params: SubagentManagerParams,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
+    control_plane: crate::ctl::ControlPlaneObserver,
 }
 
 impl SubagentManager {
@@ -210,7 +211,14 @@ impl SubagentManager {
         Self {
             params,
             jobs: Mutex::new(HashMap::new()),
+            control_plane: crate::ctl::ControlPlaneObserver::new(),
         }
+    }
+
+    /// Shares the session's control-plane observer with every subagent socket.
+    pub fn with_control_plane(mut self, observer: crate::ctl::ControlPlaneObserver) -> Self {
+        self.control_plane = observer;
+        self
     }
 
     fn jobs_guard(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Job>>> {
@@ -303,8 +311,12 @@ impl SubagentManager {
 
         let base_handler = (self.params.handler_factory)(&session);
         let depth_limited: Arc<dyn CtlHandler> = Arc::new(DepthLimited::new(base_handler));
-        let ctl = CtlServer::start(session.socket_path(), depth_limited)
-            .map_err(|error| CtlError::method(format!("cannot start subagent ctl: {error}")))?;
+        let ctl = CtlServer::start_with_observer(
+            session.socket_path(),
+            depth_limited,
+            self.control_plane.clone(),
+        )
+        .map_err(|error| CtlError::method(format!("cannot start subagent ctl: {error}")))?;
 
         // Snapshot the config at spawn time: a later settings change belongs to
         // the main agent and must not leak into this job.

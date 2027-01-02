@@ -1,5 +1,6 @@
 use super::super::tab_session::{record_skill, source_marker};
 use super::*;
+use crate::ctl::{ControlPlaneCaller, ControlPlanePosture, Method, PeerOrigin};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::Terminal;
@@ -12,10 +13,12 @@ fn info(posture: &str) -> TrustInfo {
         ssh_forwarding: false,
         keyring_forwarding: false,
         ssh_key_warning: None,
+        git_hook_warning: None,
         git_branch: "main".to_string(),
         instructions: Vec::new(),
         mcp_servers: Vec::new(),
         writable_paths: vec![PathBuf::from("/work"), PathBuf::from("/tmp/brokk/018f0a2c")],
+        control_plane: ControlPlanePosture::default(),
         telemetry: TabTelemetry {
             model: "gpt-5".to_string(),
             context_window: 200_000,
@@ -276,6 +279,39 @@ fn rail_snapshot_ssh_key_hiding_bypass_warning() {
     assert!(flat.contains("~/.ssh"), "{text}");
     assert!(flat.contains("private keys are exposed"), "{text}");
     insta::assert_snapshot!("rail_ssh_key_hiding_bypass_warning", text);
+}
+
+fn with_git_hook_warning() -> TrustInfo {
+    let mut info = populated();
+    info.git_hook_warning = Some(crate::git_hooks::GitHookWarning::new(vec![
+        "new executable hook /work/.git/hooks/pre-commit".to_string(),
+    ]));
+    info
+}
+
+#[test]
+fn rail_snapshot_git_hook_change_warning() {
+    let info = with_git_hook_warning();
+    let text = draw(&info, 80, 70);
+    let flat = text
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(flat.contains("GIT HOOK WARNING"), "{text}");
+    assert!(flat.contains("Git hook machinery changed"), "{text}");
+    assert!(flat.contains(".git/hooks/pre-"), "{text}");
+    assert!(
+        flat.contains("review your hooks before running git"),
+        "{text}"
+    );
+    let area = Rect::new(0, 0, 80, 70);
+    let rail = plan(area, &info);
+    assert!(rail
+        .cards
+        .iter()
+        .any(|card| card.key == KEY_GIT_HOOK_WARNING));
+    insta::assert_snapshot!("rail_git_hook_change_warning", text);
 }
 
 #[test]
@@ -1403,6 +1439,62 @@ fn mcp_unknown_availability_falls_back_gracefully() {
     assert!(text.contains("MCP SERVERS"), "{text}");
     assert!(text.contains("pending"), "{text}");
     assert!(text.contains("unknown"), "{text}");
+}
+
+fn with_control_plane(origin: PeerOrigin, method: Option<Method>) -> TrustInfo {
+    let mut info = populated();
+    let mut posture = ControlPlanePosture {
+        last: Some(ControlPlaneCaller {
+            origin,
+            pid: Some(4321),
+            uid: 1000,
+            method,
+        }),
+        ..ControlPlanePosture::default()
+    };
+    match origin {
+        PeerOrigin::Host => posture.host_calls = 2,
+        PeerOrigin::Sandbox => posture.sandbox_calls = 1,
+        PeerOrigin::Unknown => posture.unknown_calls = 1,
+    }
+    info.control_plane = posture;
+    info
+}
+
+#[test]
+fn control_plane_card_is_omitted_until_a_caller_is_recorded() {
+    let rail = plan(Rect::new(0, 0, 40, 90), &populated());
+    assert!(
+        !rail.cards.iter().any(|card| card.key == KEY_CONTROL),
+        "unobserved control plane must not add a rail card"
+    );
+}
+
+#[test]
+fn control_plane_card_renders_latest_caller_origin_and_method() {
+    let info = with_control_plane(PeerOrigin::Sandbox, Some(Method::McpCall));
+    let text = draw(&info, 80, 70);
+    assert!(text.contains("CONTROL PLANE"), "{text}");
+    assert!(text.contains("SANDBOX"), "{text}");
+    assert!(text.contains("mcp_call"), "{text}");
+    assert!(text.contains("sandbox 1"), "{text}");
+
+    let rail = plan(Rect::new(0, 0, 40, 90), &info);
+    assert!(rail.cards.iter().any(|card| card.key == KEY_CONTROL));
+    assert!(rail
+        .cards
+        .windows(2)
+        .all(|pair| pair[0].rect.bottom() <= pair[1].rect.y));
+    insta::assert_snapshot!("rail_control_plane_sandbox_caller", text);
+}
+
+#[test]
+fn control_plane_card_labels_host_caller() {
+    let info = with_control_plane(PeerOrigin::Host, Some(Method::Compact));
+    let text = draw(&info, 80, 70);
+    assert!(text.contains("CONTROL PLANE"), "{text}");
+    assert!(text.contains("HOST"), "{text}");
+    assert!(text.contains("compact"), "{text}");
 }
 
 #[test]

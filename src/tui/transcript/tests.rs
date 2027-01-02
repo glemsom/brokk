@@ -399,6 +399,7 @@ fn outcome_with_lines(lines: &[String], exit_code: i32) -> BashOutcome {
         timed_out: false,
         interrupted: false,
         elapsed: Duration::ZERO,
+        git_hook_warning: None,
     }
 }
 
