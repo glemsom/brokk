@@ -127,7 +127,7 @@ pub struct SubagentManagerParams {
     /// `AGENTS.md` instruction set used when rendering subagent prompts.
     pub instructions: InstructionSet,
     /// Shared skill loader; each spawn reads the current catalog so newly
-    /// spawned subagents see rescans without restarting.
+    /// spawned subagents see explicit refreshes without restarting.
     pub skills: Arc<std::sync::RwLock<SkillLoader>>,
     /// Shared host MCP manager. When present, each spawn reads its cached
     /// last-probed catalog snapshot so subagents see the current main-session
