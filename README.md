@@ -25,13 +25,14 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   sandbox). Enabled servers and compact tool signatures are delivered in the
   initial context message without inlining JSON schemas.
 - **Harness hardening**: host-owned session state writes refuse symlinks and
-  non-regular targets and create owner-only files; untrusted text is escaped
-  through one shared marker-escaping primitive (with a structural edit-validator
+  non-regular targets and create owner-only files; untrusted text, including
+  every tool-derived field of failed-tool trim stubs, is escaped through one
+  shared marker-escaping primitive (with a structural edit-validator
   assertion that system messages cannot carry a forged `[harness]` prefix),
   inline bash tool output is wrapped in an unclosable untrusted-data frame
   (covering fetched pages, MCP results, and subagent answers), and compaction
-  summaries are budgeted, escaped, and framed as untrusted derived context; the
-  prompt states explicit trust tiers; provider errors redact
+  summaries are budgeted, escaped, and framed as untrusted derived
+  context; the prompt states explicit trust tiers; provider errors redact
   credentials; workspace `.mcp.json` and SSH key-hiding bypasses surface
   explicit warnings.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
@@ -407,7 +408,10 @@ outside the recent verbatim tail (roughly the last 15% of the window, clamped
 to 8,000–32,000 tokens) and outside the current turn. Old failed, aborted, or
 interrupted tool call/result pairs collapse into one short `[harness]` stub
 retaining the tool name, command/argument summary, failure classification, and
-one-line error; oversized old tool results become a bounded head/tail excerpt
+one-line error; every tool-derived field is escaped through the shared
+untrusted-text primitive (marker table and escaped forms:
+[`docs/trust-framing.md`](docs/trust-framing.md)) so output cannot forge a
+second harness marker; oversized old tool results become a bounded head/tail excerpt
 plus a pointer to the archived full history. User messages, assistant final
 replies, harness notes, active skill contract messages (tracked by harness
 bookkeeping, not inferred from text shape), tool-call/result pairing, and the

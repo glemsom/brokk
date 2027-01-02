@@ -44,7 +44,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/sessions.rs` | session discovery/index and metadata/tool-pairing verifier backing the `brokk sessions` CLI and the `--resume` selector; consumes the transcript reader |
 | `src/prompt_history.rs` | owner-only JSON Lines store of submitted prompts (`$XDG_STATE_HOME/brokk/prompt-history.jsonl`): tolerant load, 50-entry cap, adjacent dedup, hardened atomic rewrite |
 | `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`), active-contract (`context.contracts.json`), and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, trim/compaction state transitions/file effects, and the sealed maintenance-pass lifecycle inherited from the smart-zone plan through transaction settlement, outcome/backoff persistence, failure audit, and provider-rejection revert, with no per-call session or codec arguments |
-| `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, growth/savings/outcome arithmetic, persisted maintenance state, and pass-trigger/outcome classification with credential-redacted failure reasons; no IO or runtime orchestration |
+| `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (escaped failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, growth/savings/outcome arithmetic, persisted maintenance state, and pass-trigger/outcome classification with credential-redacted failure reasons; no IO or runtime orchestration |
 | `src/maintenance.rs` | single orchestration interface for context-maintenance passes across automatic, manual, and last-resort triggers: passes the policy/trigger/system into the working-context pass lifecycle, drives trim-then-compact, performs the isolated compaction summary call, accounts and emits compaction usage, emits settled notices, and shapes the classified `PassReport` |
 | `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning, and shared git-hook warning state; argv and the child `Command` are projections of it |
 | `src/git_hooks.rs` | before/after snapshots of workspace git hook machinery (`core.hooksPath`, local config includes, default and configured hook directories) and the warning diff used by `bash`/turn/trust rail |
@@ -608,10 +608,10 @@ and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
 `context_maintenance` is the pure maintenance policy and planner: it owns
 smart-zone eligibility and backoff arithmetic, the relative recent verbatim
 tail boundary, deterministic trim planning, and persisted maintenance state.
-It depends only on `estimator`, `config`, `meter::HARNESS_PREFIX`, and provider
-message types, never on the turn engine, compaction prompt, session IO, or
-provider calls; callers pass the calibrated summary-prompt token cost into the
-budget methods.
+It depends only on `estimator`, `config`, `meter::HARNESS_PREFIX`,
+`untrusted::escape_inline`, and provider message types, never on the turn
+engine, compaction prompt, session IO, or provider calls; callers pass the
+calibrated summary-prompt token cost into the budget methods.
 `ContextSize` (defined in `src/estimator.rs`) is the shared measured
 before/after context-size pair; `TokenDelta` is the shared before/after token
 pair with derived `saved = before.saturating_sub(after)`.
@@ -1134,8 +1134,9 @@ re-establishes.
 Deterministic trimming is owned by `WorkingContext::trim`: it asks the pure
 `context_maintenance::plan_trim(messages, policy, current_turn_start,
 archive_ref, system, calibration)` planner to collapse old failed/aborted tool
-pairs into one-line harness stubs and bound oversized old tool results with an
-archive pointer, validates the replacement through the harness-owned validator,
+pairs into one-line harness stubs whose tool-derived fields are escaped through
+`src/untrusted.rs` and bound oversized old tool results with an archive pointer,
+validates the replacement through the harness-owned validator,
 remaps active-contract indices, archives the pre-trim history before adoption,
 clears the stale estimator anchor, records `ContextTrimmed` plus a user notice
 with calibrated before/after/saved `ContextSize` token estimates, and syncs
@@ -2169,6 +2170,9 @@ current-turn boundary from `take_resumed_tail` so old persisted messages on the
 first resumed turn still trim. Failed, aborted, interrupted, timed-out, or invalid-argument
 tool pairs collapse to one `[harness]` system stub carrying tool name,
 command/argument summary, exit/failure classification, and one-line error;
+every tool-derived field is escaped through `untrusted::escape_inline`
+(canonical marker table and escaped forms in `docs/trust-framing.md`) so tool
+output cannot forge additional harness markers after the leading prefix;
 oversized successful old tool results become a bounded head/tail excerpt plus a
 pointer to the pre-trim archive. User messages, assistant final text, harness
 notes, active skill/capability contracts (identified by harness-owned

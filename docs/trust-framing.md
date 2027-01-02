@@ -76,6 +76,15 @@ output.
   verbatim tail unchanged. The edit validator treats framed tool-role content
   as data, not harness-authored system structure.
 
+## Trim stub
+
+When context maintenance collapses an old failed tool call, the replacement is
+one `Role::System` message with a single authoritative leading `[harness]`
+prefix. Every tool-derived field embedded after that prefix — tool name,
+command or argument summary, failure classification, and one-line error — goes
+through `untrusted::escape_inline`. Tool output that begins with marker-looking
+text therefore appears as escaped data, never as a second harness instruction.
+
 ## Harness-prefix integrity
 
 A system-role message is harness-authored only when it starts with `[harness]`
