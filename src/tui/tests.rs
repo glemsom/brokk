@@ -12268,6 +12268,66 @@ fn control_plane_approval_modal_denies_with_escape_and_queues_requests() {
 }
 
 #[test]
+fn control_plane_approval_modal_keeps_key_hints_visible_with_long_detail() {
+    use crate::ctl::{ControlPlaneApprovalRequest, ControlPlaneDetail, Method, PeerOrigin};
+
+    let mut app = App::new(fixed_deps());
+    let session_id = app.tabs[0]
+        .transcript_snapshot()
+        .telemetry()
+        .session_id
+        .clone();
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    app.handle_control_plane_approval_request(ControlPlaneApprovalRequest {
+        session_id,
+        origin: PeerOrigin::Sandbox,
+        method: Method::SubagentSpawn,
+        detail: ControlPlaneDetail::SubagentSpawn {
+            name: Some("long running audit task".to_string()),
+            prompt_preview: "inspect every module in the workspace and summarize \
+                all risky call sites, including long paths src/very/long/path/module.rs"
+                .to_string(),
+        },
+        reply: reply_tx,
+    });
+
+    for (width, height) in [(80, 24), (56, 14), (40, 10)] {
+        let text = draw(&mut app, width, height);
+        for needle in ["approve", "deny", "Enter", "Esc"] {
+            assert!(
+                text.contains(needle),
+                "approval key hint {needle:?} clipped at {width}x{height}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn control_plane_approval_modal_renders_on_tiny_viewport() {
+    use crate::ctl::{ControlPlaneApprovalRequest, ControlPlaneDetail, Method, PeerOrigin};
+
+    let mut app = App::new(fixed_deps());
+    let session_id = app.tabs[0]
+        .transcript_snapshot()
+        .telemetry()
+        .session_id
+        .clone();
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    app.handle_control_plane_approval_request(ControlPlaneApprovalRequest {
+        session_id,
+        origin: PeerOrigin::Sandbox,
+        method: Method::OpenInBrowser,
+        detail: ControlPlaneDetail::OpenInBrowser {
+            target: "https://example.com".to_string(),
+        },
+        reply: reply_tx,
+    });
+
+    let text = draw(&mut app, 20, 6);
+    assert!(text.contains("approve"), "{text}");
+}
+
+#[test]
 fn control_plane_approval_drops_disconnected_requests() {
     use crate::ctl::{ControlPlaneApprovalRequest, ControlPlaneDetail, Method, PeerOrigin};
 

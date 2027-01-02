@@ -83,11 +83,16 @@ impl ApprovalPane {
     }
 
     pub fn popup_area(&self, area: Rect) -> Option<Rect> {
-        if area.width < 24 || area.height < 8 || !self.is_open() {
+        if area.width == 0 || area.height == 0 || !self.is_open() {
             return None;
         }
-        let width = area.width.saturating_sub(4).clamp(24, 88);
-        let height = 12.min(area.height.saturating_sub(2)).max(8);
+        // Degrade to the full viewport on tiny terminals: an invisible modal
+        // that still owns y/Enter input would let the user approve blindly.
+        let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
+        let height = 12
+            .min(area.height.saturating_sub(2))
+            .max(8)
+            .min(area.height);
         Some(Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,
@@ -149,17 +154,6 @@ impl ApprovalPane {
                 value(field_value),
             ]));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("Enter", theme::accent()),
-            Span::styled(" / ", theme::muted()),
-            Span::styled("y", theme::accent()),
-            Span::styled(" approve   ", theme::muted()),
-            Span::styled("Esc", theme::accent()),
-            Span::styled(" / ", theme::muted()),
-            Span::styled("n", theme::accent()),
-            Span::styled(" deny", theme::muted()),
-        ]));
 
         let footer_rows = if inner.height >= 2 { 2 } else { 1 };
         let body_height = inner.height.saturating_sub(footer_rows);
@@ -176,14 +170,32 @@ impl ApprovalPane {
             inner.width,
             footer_rows,
         );
+        // Keep the key hints pinned above the warning so wrapped caller text
+        // cannot push them out of the clipped body.
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("Only approve when you expect this action ", theme::muted()),
-                Span::styled("from the sandbox.", theme::muted()),
+                Span::styled("Enter", theme::accent()),
+                Span::styled(" / ", theme::muted()),
+                Span::styled("y", theme::accent()),
+                Span::styled(" approve   ", theme::muted()),
+                Span::styled("Esc", theme::accent()),
+                Span::styled(" / ", theme::muted()),
+                Span::styled("n", theme::accent()),
+                Span::styled(" deny", theme::muted()),
             ]))
             .style(Style::default().bg(theme::PANEL)),
             Rect::new(footer.x, footer.y, footer.width, 1),
         );
+        if footer_rows >= 2 {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("Only approve when you expect this action ", theme::muted()),
+                    Span::styled("from the sandbox.", theme::muted()),
+                ]))
+                .style(Style::default().bg(theme::PANEL)),
+                Rect::new(footer.x, footer.y + 1, footer.width, 1),
+            );
+        }
     }
 }
 

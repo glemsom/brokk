@@ -20,9 +20,10 @@ brokk ctl subagent --prompt <p> [--name <title>]
 Prints a job id immediately; the job runs in the background. `--name` is a
 short user-facing title shown in the TUI tab; it defaults to the prompt's
 opening words. A spawn never blocks. Spawning is host-privileged: from inside
-the sandbox it requires user confirmation in the TUI and is refused if the
-user declines or no interactive user is available; `--wait` and `--status`
-remain ungated.
+the sandbox it is auto-approved by default (a setting can require confirmation
+in the TUI); if confirmation is required and the user declines, or no
+interactive user is available, it is refused. `--wait` and `--status` remain
+ungated.
 
 ## Waiting for the answer
 

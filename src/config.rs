@@ -27,11 +27,33 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
     pub mcp: McpConfig,
+    pub approval: ApprovalConfig,
     pub subagent_auto_close: AutoCloseMode,
     /// Maximum number of subagent jobs allowed to run in parallel; local LLM
     /// setups with limited capacity may want a smaller value.
     pub subagent_max_concurrent_jobs: usize,
     pub context_maintenance: ContextMaintenanceConfig,
+}
+
+/// Sandbox-originated control-plane methods that skip the confirmation modal.
+///
+/// `open_in_browser` and `mcp_call` always prompt from the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalConfig {
+    /// Auto-approve `mcp_list` and `mcp_describe` from the sandbox.
+    pub auto_approve_mcp_metadata: bool,
+    /// Auto-approve `subagent_spawn` from the sandbox.
+    pub auto_approve_subagent_spawn: bool,
+}
+
+impl Default for ApprovalConfig {
+    fn default() -> Self {
+        Self {
+            auto_approve_mcp_metadata: true,
+            auto_approve_subagent_spawn: true,
+        }
+    }
 }
 
 /// Safe range for [`ContextMaintenanceConfig::smart_zone_percent`].
@@ -576,6 +598,7 @@ impl Default for Config {
             skills: SkillsConfig::default(),
             instructions: InstructionsConfig::default(),
             mcp: McpConfig::default(),
+            approval: ApprovalConfig::default(),
             subagent_auto_close: AutoCloseMode::default(),
             subagent_max_concurrent_jobs: 4,
             context_maintenance: ContextMaintenanceConfig::default(),
@@ -932,6 +955,10 @@ mouse_capture = false
             skills: SkillsConfig { enabled: false },
             instructions: InstructionsConfig { enabled: false },
             mcp: McpConfig::default(),
+            approval: ApprovalConfig {
+                auto_approve_mcp_metadata: false,
+                auto_approve_subagent_spawn: false,
+            },
             subagent_auto_close: AutoCloseMode::All,
             subagent_max_concurrent_jobs: 4,
             context_maintenance: ContextMaintenanceConfig {
@@ -974,6 +1001,32 @@ mouse_capture = false
         assert_eq!(
             Config::load_from(&path).unwrap().subagent_auto_close,
             AutoCloseMode::Off
+        );
+    }
+
+    #[test]
+    fn approval_auto_approve_defaults_on_and_round_trips() {
+        let defaults = Config::default();
+        assert!(defaults.approval.auto_approve_mcp_metadata);
+        assert!(defaults.approval.auto_approve_subagent_spawn);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval.toml");
+        let config = Config {
+            approval: ApprovalConfig {
+                auto_approve_mcp_metadata: false,
+                auto_approve_subagent_spawn: false,
+            },
+            ..Default::default()
+        };
+        config.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap(), config);
+
+        // Missing section keeps the defaults, so existing configs stay valid.
+        std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            Config::load_from(&path).unwrap().approval,
+            ApprovalConfig::default()
         );
     }
 

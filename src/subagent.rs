@@ -341,6 +341,7 @@ impl SubagentManager {
         let gate = match &self.control_plane_approvals {
             Some(approvals) => {
                 crate::ctl::ControlPlaneGate::new(approvals.clone(), session.id().to_string())
+                    .with_config(self.params.config.clone())
             }
             None => crate::ctl::ControlPlaneGate::headless(),
         };

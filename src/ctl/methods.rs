@@ -356,7 +356,7 @@ pub fn method_documentation() -> Vec<(String, String)> {
         ),
         (
             "subagent --prompt <p> [--name <title>] | --wait <id> | --status <id>".to_string(),
-            "Spawn, wait for, or inspect a subagent job. Spawning is host-privileged and needs user confirmation from the sandbox; wait/status stay ungated.".to_string(),
+            "Spawn, wait for, or inspect a subagent job. Spawning is host-privileged and auto-approved from the sandbox by default (settings can require confirmation); wait/status stay ungated.".to_string(),
         ),
         (
             "skill [--force] <name>".to_string(),

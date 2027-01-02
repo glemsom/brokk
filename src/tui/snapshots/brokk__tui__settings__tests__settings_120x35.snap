@@ -29,9 +29,10 @@ expression: text
                 │  AGENTS.md               enabled · read at startup                                   │                
                 │  notifications           enabled                                                     │                
                 │  auto-close tabs         off · keep finished subagent tabs                           │                
-                │  MCP enabled             enabled · user-configured and allowed workspace servers     │                
-                │  .mcp.json               off · ignore workspace servers (untrusted)                  │                
-                │  vision                  images enabled · paste attaches a thumbnail chip            │                
+                │── Approval ──                                                                        │                
+                │  auto-approve mcp list   on · mcp list/describe skip confirmation                    │                
+                │  auto-approve subagents  on · subagent spawn skips confirmation                      │                
+                │  browser open and MCP calls always ask from the sandbox                              │                
                 │↑/↓ move   Enter edit/toggle   Del remove row   Ctrl+S save   Esc cancel              │                
                 │  🔒  keys stay in env vars — never stored in config.toml                              │                
                 ╰──────────────────────────────────────────────────────────────────────────────────────╯

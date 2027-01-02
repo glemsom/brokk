@@ -72,7 +72,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, advisory/untrusted provenance rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
-| `src/ctl/approval.rs` | host-privileged control-plane confirmation details, gate, and approval request shapes |
+| `src/ctl/approval.rs` | host-privileged control-plane confirmation details, gate, config-backed auto-approve policy, and approval request shapes |
 | `src/ctl/peer.rs` | kernel-backed control-plane caller origin identification and shared caller observer for the trust rail |
 | `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio and streamable-HTTP transports, JSON-RPC connection/cancellation, result normalization, startup parallel catalog probe and bounded model-facing catalog model/renderer (`catalog.rs`), list/describe projections, `McpCtl` handler, and `brokk mcp` CLI framing |
 | `src/subagent.rs` | subagent manager/jobs |
@@ -157,9 +157,15 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
     pub mcp: McpConfig,
+    pub approval: ApprovalConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
     pub subagent_max_concurrent_jobs: usize, // default 4; parallel subagent job cap
     pub context_maintenance: ContextMaintenanceConfig,
+}
+
+pub struct ApprovalConfig {
+    pub auto_approve_mcp_metadata: bool,    // default true; sandbox mcp_list/mcp_describe
+    pub auto_approve_subagent_spawn: bool,  // default true; sandbox subagent_spawn
 }
 
 pub enum AutoCloseMode { Off, Successful, All } // serde snake_case, default Off
@@ -2798,8 +2804,9 @@ confirmation. Enter/`y` approves, Esc/`n` denies; the modal shows the calling
 tab name, session id, origin, method, and the affected server/tool, target, or
 subagent name/prompt preview. Multiple requests queue; a request whose caller
 disconnected is pruned on tick and its closed reply is ignored. With no
-receiver (tests or headless), the gate refuses non-host host-privileged calls
-with a clear method error instead of auto-approving.
+receiver (tests or headless), the gate still auto-approves methods enabled in
+the shared `ApprovalConfig` and refuses the rest with a clear method error
+instead of approving them.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab
 from live sources: shared session facts come from `deps` (posture from
@@ -2825,7 +2832,8 @@ effort, context window, session turn cap, the vision toggle, extra writable
 paths, sandbox env allowlist names (names only, never values; absent host
 variables are skipped, and the trust rail keeps showing writable paths only),
 SSH agent forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
-toggle, notifications, the MCP master toggle, `.mcp.json` workspace servers
+toggle, notifications, auto-approve toggles for sandbox `mcp_list`/`mcp_describe`
+and `subagent_spawn`, the MCP master toggle, `.mcp.json` workspace servers
 (inert while the MCP master toggle is off; the row says so), and subagent tab
 auto-close (`off`/`successful`/`all`). Enabling `.mcp.json` workspace servers
 from off requires explicit confirmation before saving: the pane replaces its
@@ -2841,8 +2849,9 @@ hand-edited bad config cannot save through the pane. `Ctrl+S` is the only save
 path (committing any in-progress edit first); the pane has no Save/Cancel
 action rows. Disabling vision rejects an attachment-bearing turn before it
 starts, with a composer/status message; it never silently drops images. Saving
-applies notifications live through the chrome snapshot, makes the auto-close
-policy apply to the next completion without a restart, reconfigures MCP
+applies notifications live through the chrome snapshot, updates the shared
+approval policy for all control-plane gates without a restart, makes the
+auto-close policy apply to the next completion without a restart, reconfigures MCP
 catalog/resolution immediately for master or workspace toggle changes, and
 persists everything in `config.toml`, so the next launch starts with the same
 policy.
@@ -3814,17 +3823,22 @@ cannot cover it.
   private session directory is masked from the sandbox, with
   only the socket exposed as a read-only file bind over a read-only parent
   mount, so sandboxed clients can connect but cannot unlink or replace it.
-- Host-privileged methods are gated for non-host peers. `open_in_browser`,
-  `subagent_spawn`, `mcp_call`, `mcp_list`, and `mcp_describe` require explicit
-  user confirmation when the caller is sandbox-originated or unclassified; the
+- Host-privileged methods are gated for non-host peers. `open_in_browser` and
+  `mcp_call` always require explicit user confirmation when the caller is
+  sandbox-originated or unclassified; `mcp_list`, `mcp_describe`, and
+  `subagent_spawn` do so only when their independent `ApprovalConfig` toggle is
+  off (both default on, evaluated live from the shared config in the gate). The
   TUI modal shows method, calling session name/id, and the affected
-  server/tool, browser target, or subagent name/prompt preview. Denial,
-  headless/unavailable UI, and prompt closure are method errors (exit 1) that
-  name the method and reason; nothing is auto-approved. Routine in-sandbox
-  methods (`skill`, `compact`, `subagent_wait`, `subagent_status`) remain
-  ungated. Host-originated callers take the unchanged path with no prompt and
-  no response-shape changes. The TUI is the only approval source; there is no
-  protocol field or environment/cwd signal a caller can supply to claim host
+  server/tool, browser target, or subagent name/prompt preview, with the key
+  hints pinned in the footer so wrapped detail cannot clip them; on tiny
+  terminals the modal degrades to the viewport instead of becoming an invisible
+  input owner. Denial, headless/unavailable UI, and prompt closure are method
+  errors (exit 1) that name the method and reason; gated calls are never
+  auto-approved. Routine in-sandbox methods (`skill`, `compact`,
+  `subagent_wait`, `subagent_status`) remain ungated. Host-originated callers
+  take the unchanged path with no prompt and no response-shape changes. The TUI
+  and the host-owned approval settings are the only approval sources; there is
+  no protocol field or environment/cwd signal a caller can supply to claim host
   origin.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable;
   `brokk mcp` adds 4 for unknown server/tool. Errors that should map to exit 4
@@ -4147,9 +4161,11 @@ cannot cover it.
   capability rather than a shell command, `brokk ctl --list` lists every
   capability, and invented method names fail. It also states that `brokk ctl`
   methods act on the host, that routine `skill`/`compact`/job-inspection calls
-  work directly from the sandbox, and that host-privileged methods (browser,
-  subagent spawn, MCP list/describe/call) require user confirmation from the
-  sandbox and are refused if declined or no interactive user is available. This
+  work directly from the sandbox, that MCP list/describe and subagent spawn are
+  auto-approved by default, and that browser and MCP calls require user
+  confirmation from the sandbox; any sandbox call is refused if the user
+  declines or no interactive user is available, and auto-approved methods can
+  require confirmation when their setting is off. This
   replaced a bare `brokk ctl --help` pointer, which gave no cue connecting a
   user-facing intent to a capability; measured over 86 recorded sessions that
   left `open_in_browser` reached in 4 and `notify` in 2, while the two

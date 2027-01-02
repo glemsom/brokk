@@ -939,7 +939,8 @@ fn run(cli: Cli) -> ExitCode {
             socket_path,
             handler,
             control_plane.clone(),
-            ControlPlaneGate::new(approval_tx, session.id().to_string()),
+            ControlPlaneGate::new(approval_tx, session.id().to_string())
+                .with_config(config.clone()),
         )
     };
     let ctl = match ctl {

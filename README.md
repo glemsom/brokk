@@ -123,6 +123,10 @@ enabled = true
 [instructions]
 enabled = true
 
+[approval]
+auto_approve_mcp_metadata = true   # sandbox mcp list/describe skip confirmation
+auto_approve_subagent_spawn = true # sandbox subagent --prompt skips confirmation
+
 [mcp]
 enabled = true
 workspace_servers = false   # opt in to untrusted .mcp.json: runs repository host commands outside the sandbox
@@ -195,6 +199,13 @@ Key points:
   semantics. See
   [Workspace `.mcp.json` trust boundary](#workspace-mcpjson-trust-boundary)
   for accepted entries, collision handling, and security rules.
+- **`[approval]`** controls which sandbox-originated control-plane calls skip
+  the TUI confirmation modal. `auto_approve_mcp_metadata` (default `true`)
+  covers `mcp list` and `mcp describe`; `auto_approve_subagent_spawn` (default
+  `true`) covers `subagent --prompt`. Turning either off requires confirmation
+  for that method. `open_in_browser` and `mcp call` always require
+  confirmation from the sandbox. Both toggles are in the settings overlay under
+  `Approval`, and changes apply live to existing sessions and subagent sockets.
 - **`subagent_auto_close`** is UI-only: `successful` closes settled subagent
   tabs whose turn completed without error or interruption; `all` also closes
   failed/cancelled ones. Main is never closed, and subagent jobs/answers stay
@@ -346,7 +357,8 @@ verbatim with hard newlines, including landing-page and padding rows.
 name, base URL, model, wire format, reasoning effort, context window, smart-zone
 percent, turn cap, vision, extra writable paths, sandbox env var names (`sandbox.env_allowlist`:
 names only, never values), SSH-agent forwarding, keyring forwarding, skills,
-`AGENTS.md`, notifications, the MCP master toggle, `.mcp.json` workspace
+`AGENTS.md`, notifications, auto-approve toggles for sandbox MCP
+list/describe and subagent spawn, the MCP master toggle, `.mcp.json` workspace
 servers (inert while MCP is off), and subagent auto-close. `api_key_env` is
 shown read-only because it is the name of an environment variable, not a
 secret. Enabling `.mcp.json` workspace servers from off requires confirming an
@@ -664,12 +676,13 @@ namespace), not from environment or working directory; each accepted caller is
 logged with its origin and recorded for the trust rail.
 
 Host-privileged methods are gated for callers from inside the sandbox:
-`open_in_browser`, `subagent --prompt`, and the MCP bridge
-(`brokk mcp list/describe/call`) require confirmation in a TUI modal showing
-the calling session, method, and affected server/tool, target, or subagent
-before they run. Denying the prompt, running without an interactive UI, or
-closing the prompt refuses the call with exit 1 and an explanatory message;
-nothing is auto-approved. Routine in-sandbox methods (`skill`, `compact`,
+`open_in_browser` and `mcp call` always require confirmation in a TUI modal
+showing the calling session, method, and affected server/tool or target before
+they run. `mcp list`, `mcp describe`, and `subagent --prompt` are auto-approved
+by default, with independent toggles under `[approval]` / the settings overlay;
+when a toggle is off, the same modal applies. Denying the prompt, running
+without an interactive UI, or closing the prompt refuses a gated call with exit
+1 and an explanatory message. Routine in-sandbox methods (`skill`, `compact`,
 `subagent --wait`/`--status`) remain ungated, and calls from the host terminal
 are unchanged with no prompt. Origin is determined from kernel peer evidence
 only, so environment variables, working directory, or request fields cannot
@@ -709,8 +722,9 @@ harness itself (turn/subagent completion and failure, gated by
 `brokk mcp` is the host-side bridge to configured MCP servers. Like `brokk ctl`
 it is stateless: it loads no config, creates no session or sandbox, and works
 inside Bubblewrap with only `BROKK_SOCK` pointing at the running session.
-Sandbox-originated calls to `list`, `describe`, and `call` are host-privileged
-and require user confirmation in the TUI; host-terminal calls run directly.
+Sandbox-originated calls to `list`, `describe`, and `call` are host-privileged:
+`list` and `describe` are auto-approved by default, while `call` requires user
+confirmation in the TUI; host-terminal calls run directly.
 
 ### Commands
 

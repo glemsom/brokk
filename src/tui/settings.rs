@@ -68,6 +68,10 @@ pub enum Target {
     Notifications,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
+    /// Auto-approve sandbox `mcp_list` / `mcp_describe` requests.
+    AutoApproveMcpMetadata,
+    /// Auto-approve sandbox `subagent_spawn` requests.
+    AutoApproveSubagentSpawn,
     /// Master switch for all MCP servers.
     McpEnabled,
     /// Allow untrusted workspace root `.mcp.json` MCP servers.
@@ -180,6 +184,8 @@ impl SettingsPane {
             Target::InstructionsEnabled,
             Target::Notifications,
             Target::AutoClose,
+            Target::AutoApproveMcpMetadata,
+            Target::AutoApproveSubagentSpawn,
             Target::McpEnabled,
             Target::McpWorkspaceServers,
             Target::Vision,
@@ -333,6 +339,16 @@ impl SettingsPane {
                 self.config.subagent_auto_close = self.config.subagent_auto_close.next();
                 self.error = None;
             }
+            Target::AutoApproveMcpMetadata => {
+                self.config.approval.auto_approve_mcp_metadata =
+                    !self.config.approval.auto_approve_mcp_metadata;
+                self.error = None;
+            }
+            Target::AutoApproveSubagentSpawn => {
+                self.config.approval.auto_approve_subagent_spawn =
+                    !self.config.approval.auto_approve_subagent_spawn;
+                self.error = None;
+            }
             Target::McpEnabled => {
                 self.config.mcp.enabled = !self.config.mcp.enabled;
                 self.error = None;
@@ -368,6 +384,8 @@ impl SettingsPane {
             | Target::InstructionsEnabled
             | Target::Notifications
             | Target::AutoClose
+            | Target::AutoApproveMcpMetadata
+            | Target::AutoApproveSubagentSpawn
             | Target::McpEnabled
             | Target::McpWorkspaceServers
             | Target::Vision => {
@@ -1114,6 +1132,30 @@ impl SettingsPane {
             ),
             false,
         ));
+        rows.push(header("Approval"));
+        rows.push(field(
+            Target::AutoApproveMcpMetadata,
+            "auto-approve mcp list",
+            if self.config.approval.auto_approve_mcp_metadata {
+                "on · mcp list/describe skip confirmation".to_string()
+            } else {
+                "off · confirm sandbox mcp list/describe".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
+            Target::AutoApproveSubagentSpawn,
+            "auto-approve subagents",
+            if self.config.approval.auto_approve_subagent_spawn {
+                "on · subagent spawn skips confirmation".to_string()
+            } else {
+                "off · confirm sandbox subagent spawn".to_string()
+            },
+            false,
+        ));
+        rows.push(note(
+            "browser open and MCP calls always ask from the sandbox".to_string(),
+        ));
         rows.push(field(
             Target::McpEnabled,
             "MCP enabled",
@@ -1474,6 +1516,46 @@ mod tests {
         pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
         let text = draw(&mut pane, 120, 35);
         insta::assert_snapshot!("settings_workspace_mcp_confirm_120x35", text);
+    }
+
+    #[test]
+    fn approval_auto_approve_toggles_default_on_and_save() {
+        let mut pane = SettingsPane::new(&Config::default());
+        assert!(pane.config().approval.auto_approve_mcp_metadata);
+        assert!(pane.config().approval.auto_approve_subagent_spawn);
+
+        let text = draw(&mut pane, 120, 40);
+        assert!(text.contains("auto-approve mcp list"), "{text}");
+        assert!(
+            text.contains("mcp list/describe skip confirmation"),
+            "{text}"
+        );
+        assert!(text.contains("auto-approve subagents"), "{text}");
+        assert!(text.contains("subagent spawn skips confirmation"), "{text}");
+        assert!(
+            text.contains("browser open and MCP calls always ask"),
+            "{text}"
+        );
+
+        navigate_to(&mut pane, Target::AutoApproveMcpMetadata);
+        pane.handle_key(plain(KeyCode::Right));
+        assert!(!pane.config().approval.auto_approve_mcp_metadata);
+        assert!(pane.config().approval.auto_approve_subagent_spawn);
+        let off = draw(&mut pane, 120, 40);
+        assert!(off.contains("confirm sandbox mcp list/describe"), "{off}");
+
+        navigate_to(&mut pane, Target::AutoApproveSubagentSpawn);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().approval.auto_approve_subagent_spawn);
+        let off = draw(&mut pane, 120, 40);
+        assert!(off.contains("confirm sandbox subagent spawn"), "{off}");
+
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert!(!config.approval.auto_approve_mcp_metadata);
+        assert!(!config.approval.auto_approve_subagent_spawn);
     }
 
     #[test]

@@ -2,10 +2,12 @@
 //! Contract: `docs/architecture.md` — ctl and subagents.
 
 use std::fmt;
+use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::config::{ApprovalConfig, Config};
 use crate::ctl::methods::{CtlError, CtlResult};
 use crate::ctl::peer::{PeerIdentity, PeerOrigin};
 use crate::ctl::proto::Method;
@@ -95,10 +97,12 @@ impl fmt::Debug for ControlPlaneApprovalRequest {
 }
 
 /// Per-server gate that routes non-host confirmations to the shared TUI
-/// channel. A gate without a sender refuses instead of approving.
+/// channel. A gate without a sender still auto-approves methods enabled by the
+/// live [`ApprovalConfig`] and refuses the rest.
 #[derive(Debug, Clone, Default)]
 pub struct ControlPlaneGate {
     interactive: Option<(mpsc::UnboundedSender<ControlPlaneApprovalRequest>, String)>,
+    config: Option<Arc<RwLock<Config>>>,
 }
 
 impl ControlPlaneGate {
@@ -109,16 +113,49 @@ impl ControlPlaneGate {
     ) -> Self {
         Self {
             interactive: Some((requests, session_id.into())),
+            config: None,
         }
     }
 
-    /// Builds a gate with no interactive user; non-host calls are refused.
+    /// Shares the session config so settings toggles apply to gate decisions
+    /// without restarting the ctl servers.
+    pub fn with_config(mut self, config: Arc<RwLock<Config>>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Builds a gate with no interactive user; non-host calls are refused
+    /// unless auto-approved by the approval settings.
     pub fn headless() -> Self {
         Self::default()
     }
 
-    /// Authorizes `method` for a peer. Host callers and routine in-sandbox
-    /// methods pass immediately; everything else needs a user decision.
+    fn approval_config(&self) -> ApprovalConfig {
+        match &self.config {
+            Some(config) => config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .approval
+                .clone(),
+            None => ApprovalConfig::default(),
+        }
+    }
+
+    fn auto_approved(&self, method: Method) -> bool {
+        let approval = self.approval_config();
+        match method {
+            Method::McpList | Method::McpDescribe => approval.auto_approve_mcp_metadata,
+            Method::SubagentSpawn => approval.auto_approve_subagent_spawn,
+            Method::OpenInBrowser | Method::McpCall => false,
+            Method::SubagentWait | Method::SubagentStatus | Method::Skill | Method::Compact => {
+                false
+            }
+        }
+    }
+
+    /// Authorizes `method` for a peer. Host callers, routine in-sandbox
+    /// methods, and methods enabled in [`ApprovalConfig`] pass immediately;
+    /// everything else needs a user decision.
     pub async fn authorize(
         &self,
         identity: &PeerIdentity,
@@ -126,6 +163,9 @@ impl ControlPlaneGate {
         detail: ControlPlaneDetail,
     ) -> CtlResult<()> {
         if identity.origin == PeerOrigin::Host || !method.requires_confirmation_from_non_host() {
+            return Ok(());
+        }
+        if self.auto_approved(method) {
             return Ok(());
         }
         let caller = match identity.origin {
@@ -363,6 +403,143 @@ mod tests {
             request.reply.send(true).is_err(),
             "a late decision must not panic or approve a disconnected caller"
         );
+    }
+
+    #[tokio::test]
+    async fn default_auto_approves_mcp_metadata_and_subagent_spawn() {
+        let gate = ControlPlaneGate::headless();
+        let cases = [
+            (
+                Method::McpList,
+                ControlPlaneDetail::McpList { server: None },
+            ),
+            (
+                Method::McpDescribe,
+                ControlPlaneDetail::McpDescribe {
+                    server: "docs".to_string(),
+                    tool: None,
+                },
+            ),
+            (
+                Method::SubagentSpawn,
+                ControlPlaneDetail::SubagentSpawn {
+                    name: None,
+                    prompt_preview: "inspect".to_string(),
+                },
+            ),
+        ];
+        for (method, detail) in cases {
+            gate.authorize(&sandbox(), method, detail)
+                .await
+                .unwrap_or_else(|error| panic!("{method:?} should be auto-approved: {error}"));
+        }
+
+        for (method, detail) in [
+            (
+                Method::OpenInBrowser,
+                ControlPlaneDetail::OpenInBrowser {
+                    target: "https://example.com".to_string(),
+                },
+            ),
+            (Method::McpCall, detail()),
+        ] {
+            let error = gate
+                .authorize(&sandbox(), method, detail)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("requires user confirmation"));
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_settings_can_require_confirmation_again() {
+        let config = Arc::new(RwLock::new(Config {
+            approval: ApprovalConfig {
+                auto_approve_mcp_metadata: false,
+                auto_approve_subagent_spawn: false,
+            },
+            ..Default::default()
+        }));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let gate = ControlPlaneGate::new(tx, "session-1").with_config(config.clone());
+
+        let waiting = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.authorize(
+                    &sandbox(),
+                    Method::McpList,
+                    ControlPlaneDetail::McpList { server: None },
+                )
+                .await
+            })
+        };
+        let request = rx.recv().await.expect("confirmation request");
+        assert_eq!(request.method, Method::McpList);
+        request.reply.send(false).unwrap();
+        assert!(waiting
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("denied by the user"));
+
+        let headless = ControlPlaneGate::headless().with_config(config);
+        let error = headless
+            .authorize(
+                &sandbox(),
+                Method::SubagentSpawn,
+                ControlPlaneDetail::SubagentSpawn {
+                    name: None,
+                    prompt_preview: "inspect".to_string(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires user confirmation"));
+    }
+
+    #[tokio::test]
+    async fn approval_setting_toggles_apply_live_to_gate() {
+        let config = Arc::new(RwLock::new(Config::default()));
+        let gate = ControlPlaneGate::headless().with_config(config.clone());
+
+        gate.authorize(
+            &sandbox(),
+            Method::McpDescribe,
+            ControlPlaneDetail::McpDescribe {
+                server: "docs".to_string(),
+                tool: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        config.write().unwrap().approval.auto_approve_mcp_metadata = false;
+        let error = gate
+            .authorize(
+                &sandbox(),
+                Method::McpDescribe,
+                ControlPlaneDetail::McpDescribe {
+                    server: "docs".to_string(),
+                    tool: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires user confirmation"));
+
+        // The subagent toggle is independent and still auto-approves.
+        gate.authorize(
+            &sandbox(),
+            Method::SubagentSpawn,
+            ControlPlaneDetail::SubagentSpawn {
+                name: None,
+                prompt_preview: "inspect".to_string(),
+            },
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

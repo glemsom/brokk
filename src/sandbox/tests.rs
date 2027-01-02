@@ -3849,7 +3849,7 @@ def call(request):
     return data.decode().strip()
 for name, request in [
     ("BROWSER", {"v": 1, "method": "open_in_browser", "params": {"target": "https://denied.example"}, "origin": "host", "peer_origin": "host"}),
-    ("MCP", {"v": 1, "method": "mcp_list", "params": {}}),
+    ("MCP", {"v": 1, "method": "mcp_call", "params": {"server": "docs", "tool": "search", "arguments": {}}}),
     ("SKILL", {"v": 1, "method": "skill", "params": {"name": "deploy"}}),
 ]:
     print(name + "=" + call(request))
@@ -3889,7 +3889,7 @@ PY
     assert!(browser.contains("requires user confirmation"), "{browser}");
     let mcp = line("MCP=");
     assert!(mcp.contains(r#""ok":false"#), "{mcp}");
-    assert!(mcp.contains("mcp_list"), "{mcp}");
+    assert!(mcp.contains("mcp_call"), "{mcp}");
     assert!(mcp.contains("requires user confirmation"), "{mcp}");
     let skill = line("SKILL=");
     assert!(skill.contains(r#""ok":true"#), "{skill}");

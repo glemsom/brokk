@@ -49,8 +49,8 @@ feedback.
 Showing something on the user's screen (for example a file or URL in their
 browser) is a Brokk capability, not a shell command. `brokk ctl --list` lists
 every capability; invented method names fail. `brokk ctl` methods act on the
-host: `skill`, `compact`, and inspecting an existing subagent job work directly
-from the sandbox, while host-privileged methods (opening a browser, spawning a
-subagent, and MCP list/describe/call) require user confirmation when called
-from the sandbox and are refused if the user declines or no interactive user is
-available.
+host: `skill`, `compact`, inspecting an existing subagent job, MCP list/describe,
+and spawning a subagent work directly from the sandbox by default, while
+opening a browser and MCP calls require user confirmation; a sandbox call is
+refused if the user declines or no interactive user is available, and the
+auto-approved methods can be set to require confirmation too.

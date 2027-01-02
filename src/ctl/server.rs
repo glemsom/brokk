@@ -824,6 +824,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sandbox_peer_auto_approved_methods_skip_prompt_by_default() {
+        use crate::ctl::approval::ControlPlaneGate;
+
+        let gate = ControlPlaneGate::headless();
+        for (method, params) in [
+            (Method::McpList, json!({})),
+            (Method::McpDescribe, json!({ "server": "docs" })),
+            (Method::SubagentSpawn, json!({ "prompt": "inspect" })),
+        ] {
+            let response =
+                dispatch_for_peer(method, &params, &MockCtl, &sandbox_identity(), &gate).await;
+
+            let error = response.error.unwrap_or_default();
+            assert!(
+                !error.contains("requires user confirmation"),
+                "{method:?} should skip the gate: {error}"
+            );
+            assert!(
+                error.contains("not available"),
+                "{method:?} should reach the handler: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_gated_request_is_rejected_before_prompting() {
         use crate::ctl::approval::ControlPlaneGate;
 
