@@ -1003,7 +1003,19 @@ async fn subagent_bash_uses_shared_timeout_clamp_and_elapsed_reporting() {
         .expect("tool_result event");
     let output = result["output"].as_str().expect("tool output");
     assert!(output.starts_with("exit code: 0 · elapsed "), "{output}");
-    assert!(output.contains("\n\nok\n"), "{output}");
+    assert!(
+        output.contains(crate::untrusted::UNTRUSTED_OPEN_MARKER),
+        "{output}"
+    );
+    assert!(
+        output.contains(crate::untrusted::UNTRUSTED_NOTICE),
+        "{output}"
+    );
+    assert!(
+        output.ends_with(crate::untrusted::UNTRUSTED_CLOSE_MARKER),
+        "{output}"
+    );
+    assert!(output.contains("\nok\n"), "{output}");
     let elapsed_secs = result["elapsed_secs"].as_f64().expect("elapsed seconds");
     assert!(elapsed_secs >= 0.1, "elapsed_secs {elapsed_secs}");
     let _ = harness.drain_spawned();

@@ -833,6 +833,7 @@ impl App {
             ssh_forwarding: self.deps.sandbox.forwards_ssh_agent(),
             keyring_forwarding: self.deps.sandbox.forwards_keyring(),
             ssh_key_warning: self.deps.sandbox.ssh_key_hiding_warning().cloned(),
+            git_hook_warning: self.deps.sandbox.git_hook_warning(),
             git_branch: trust_panel::read_git_branch(&self.deps.workspace),
             instructions: self.deps.instructions.rail_lines(),
             mcp_servers: self
@@ -2036,6 +2037,9 @@ impl App {
             self.tabs.clear_auto_close_deferrals();
         }
         if let Some(sandbox) = new_sandbox {
+            if let Some(warning) = self.deps.sandbox.git_hook_warning() {
+                sandbox.record_git_hook_warning(warning);
+            }
             self.deps.sandbox = Arc::new(sandbox);
         }
         // Rebuild only from workspace/sandbox: the stable system

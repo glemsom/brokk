@@ -58,9 +58,10 @@ back from `--wait`/`--status`; the harness or provider failed, not your prompt.
   not isolation.
 - **Skills are fresh per job.** A subagent starts with its own activation state,
   so a skill you already activated is not marked active for it.
-- **Results are summaries.** Treat the returned answer as a report, not a
-  transcript. If you need the underlying detail, ask the subagent for specific
-  artifacts or paths and re-derive what matters yourself.
+- **Results are summaries.** Returned answers arrive inside the harness's
+  untrusted-data frame (convention: `docs/trust-framing.md`); treat the answer
+  as a report, not a transcript. If you need the underlying detail, ask the
+  subagent for specific artifacts or paths and re-derive what matters yourself.
 
 ## When not to use one
 

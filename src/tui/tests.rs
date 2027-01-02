@@ -6406,6 +6406,7 @@ fn tool_outcome() -> crate::bash::BashOutcome {
         timed_out: false,
         interrupted: false,
         elapsed: Duration::ZERO,
+        git_hook_warning: None,
     }
 }
 
@@ -6423,6 +6424,7 @@ fn tool_outcome_with_lines(count: usize, exit_code: i32) -> crate::bash::BashOut
         timed_out: false,
         interrupted: false,
         elapsed: Duration::ZERO,
+        git_hook_warning: None,
     }
 }
 

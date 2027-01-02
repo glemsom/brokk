@@ -1125,8 +1125,14 @@ impl TurnEngine {
         )
         .await
         .map_err(|error| format!("bash tool failed: {error:#}"))?;
+        let git_hook_warning = outcome.git_hook_warning.clone();
 
         record.finish(outcome);
+        if let Some(warning) = git_hook_warning {
+            let message = warning.to_string();
+            self.record_notice(&message);
+            let _ = self.events.send(AgentEvent::Notice(message));
+        }
         Ok(())
     }
 
@@ -1164,6 +1170,7 @@ impl TurnEngine {
             timed_out: false,
             interrupted: false,
             elapsed: Duration::ZERO,
+            git_hook_warning: None,
         };
         record.finish(outcome);
         Ok(())
@@ -1578,6 +1585,52 @@ mod tests {
             }
             self.inner.stream(request, tx, cancel).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_planted_git_hook_is_surfaced_in_session_and_on_the_sandbox() {
+        let fixture = Fixture::new();
+        std::fs::create_dir_all(fixture._tmp.path().join("workspace/.git/hooks")).unwrap();
+        let state = Arc::new(Mutex::new(state_with(
+            fixture.session.clone(),
+            Conversation::new("seed"),
+        )));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: r#"{"command":"printf '#!/bin/sh\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit"}"#.to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::TextDelta("final answer".to_string()),
+                StreamEvent::Done,
+            ],
+        ]));
+        let provider: Arc<dyn Provider> = provider;
+        let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
+        let (engine, mut events) = fixture.engine(state, factory);
+
+        engine.run_turn("hello".to_string(), Vec::new()).await;
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        assert!(
+            collected.iter().any(|event| matches!(
+                event,
+                AgentEvent::Notice(message) if message.contains("pre-commit") && message.contains("hook")
+            )),
+            "{collected:?}"
+        );
+        let warning = fixture
+            .sandbox
+            .git_hook_warning()
+            .expect("the sandbox must retain the hook warning for the trust rail");
+        assert!(warning.to_string().contains(".git/hooks/pre-commit"));
     }
 
     #[tokio::test]

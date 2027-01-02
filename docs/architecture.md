@@ -44,16 +44,17 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/sessions.rs` | session discovery/index and metadata/tool-pairing verifier backing the `brokk sessions` CLI and the `--resume` selector; consumes the transcript reader |
 | `src/prompt_history.rs` | owner-only JSON Lines store of submitted prompts (`$XDG_STATE_HOME/brokk/prompt-history.jsonl`): tolerant load, 50-entry cap, adjacent dedup, hardened atomic rewrite |
 | `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`), active-contract (`context.contracts.json`), and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, trim/compaction state transitions/file effects, and the sealed maintenance-pass lifecycle inherited from the smart-zone plan through transaction settlement, outcome/backoff persistence, failure audit, and provider-rejection revert, with no per-call session or codec arguments |
-| `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, growth/savings/outcome arithmetic, persisted maintenance state, and pass-trigger/outcome classification with credential-redacted failure reasons; no IO or runtime orchestration |
+| `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (escaped failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, growth/savings/outcome arithmetic, persisted maintenance state, and pass-trigger/outcome classification with credential-redacted failure reasons; no IO or runtime orchestration |
 | `src/maintenance.rs` | single orchestration interface for context-maintenance passes across automatic, manual, and last-resort triggers: passes the policy/trigger/system into the working-context pass lifecycle, drives trim-then-compact, performs the isolated compaction summary call, accounts and emits compaction usage, emits settled notices, and shapes the classified `PassReport` |
-| `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning; argv and the child `Command` are projections of it |
+| `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning, and shared git-hook warning state; argv and the child `Command` are projections of it |
+| `src/git_hooks.rs` | before/after snapshots of workspace git hook machinery (`core.hooksPath`, local config includes, default and configured hook directories) and the warning diff used by `bash`/turn/trust rail |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
-| `src/bash.rs` | `bash` tool schema, execution, and owner-only no-follow output capture |
+| `src/bash.rs` | `bash` tool schema, execution, owner-only no-follow output capture, and git-hook change detection around each command |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth, shared provider-error snippet formatting and credential redaction |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, and raw harness-marker detection for validation |
+| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, untrusted-data frame formatter, and raw harness-marker detection for validation |
 | `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, forged-harness-prefix, vision-gate, provenance checks, and harness-owned replacement validation |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
@@ -607,10 +608,10 @@ and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
 `context_maintenance` is the pure maintenance policy and planner: it owns
 smart-zone eligibility and backoff arithmetic, the relative recent verbatim
 tail boundary, deterministic trim planning, and persisted maintenance state.
-It depends only on `estimator`, `config`, `meter::HARNESS_PREFIX`, and provider
-message types, never on the turn engine, compaction prompt, session IO, or
-provider calls; callers pass the calibrated summary-prompt token cost into the
-budget methods.
+It depends only on `estimator`, `config`, `meter::HARNESS_PREFIX`,
+`untrusted::escape_inline`, and provider message types, never on the turn
+engine, compaction prompt, session IO, or provider calls; callers pass the
+calibrated summary-prompt token cost into the budget methods.
 `ContextSize` (defined in `src/estimator.rs`) is the shared measured
 before/after context-size pair; `TokenDelta` is the shared before/after token
 pair with derived `saved = before.saturating_sub(after)`.
@@ -1133,8 +1134,9 @@ re-establishes.
 Deterministic trimming is owned by `WorkingContext::trim`: it asks the pure
 `context_maintenance::plan_trim(messages, policy, current_turn_start,
 archive_ref, system, calibration)` planner to collapse old failed/aborted tool
-pairs into one-line harness stubs and bound oversized old tool results with an
-archive pointer, validates the replacement through the harness-owned validator,
+pairs into one-line harness stubs whose tool-derived fields are escaped through
+`src/untrusted.rs` and bound oversized old tool results with an archive pointer,
+validates the replacement through the harness-owned validator,
 remaps active-contract indices, archives the pre-trim history before adoption,
 clears the stale estimator anchor, records `ContextTrimmed` plus a user notice
 with calibrated before/after/saved `ContextSize` token estimates, and syncs
@@ -1627,6 +1629,36 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   directory.
 - The unsafe posture is unaffected: no binds, host environment inherited.
 
+### Workspace git hook protection
+
+The workspace is writable by design, including `.git`. A sandboxed command
+could otherwise plant an executable hook or repoint `core.hooksPath` at a
+directory outside the repository, and that code would run on the next
+host-side git operation outside the sandbox. Brokk uses detection rather than
+blocking writes: it never changes mounts for this and does not interfere with
+legitimate host hook editing or repository tooling.
+
+- Around every `bash` call, `src/git_hooks.rs` snapshots the workspace
+  repository's hook machinery: the resolved git directory (including `.git`
+  files/`gitdir:` links and linked-worktree `commondir`), the effective local
+  `core.hooksPath` from `config`/`config.worktree` (following local
+  `include.path` entries), the default `hooks/` directory, and any directory
+  named by `core.hooksPath`. Hook entries record type, executable bit, size,
+  and content fingerprint; `.sample` files are ignored because git never
+  executes them.
+- A change to either the hooks directory contents or `core.hooksPath` yields a
+  `GitHookWarning` detailing the affected path(s)/config value. The snapshot is
+  taken before and after each command, so host edits between commands are not
+  attributed to the agent.
+- Detection covers both planting/modifying hook code in the repository and
+  repointing `core.hooksPath` at an external directory (or planting a hook
+  there). It is deliberately advisory: the host files are not blocked, and
+  ordinary workspace writes and host hook edits are unaffected.
+- The warning is stored on the live `Sandbox` (shared across clones/subagents),
+  returned on `BashOutcome::git_hook_warning`, logged with `tracing::warn!`,
+  recorded as a session transcript notice plus `AgentEvent::Notice` by the turn
+  engine, and rendered on the trust rail as `GIT HOOK WARNING`.
+
 ### Keyring forwarding (opt-in)
 
 - `sandbox.forward_keyring` (default `false`) opts into exposing the host
@@ -1684,9 +1716,10 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   `keyring_bus_address`, or the other construction-baked sandbox fields change,
   so an obsolete proxy is shut down once no clone still holds it.
 - Trust rail and settings: the trust rail's `TrustInfo` is derived from live
-  sources on every read. `keyring_forwarding`, `ssh_forwarding`, and
-  `ssh_key_warning` come from the live sandbox (`forwards_keyring()`,
-  `forwards_ssh_agent()`, `ssh_key_hiding_warning()`) and `writable_paths` from
+  sources on every read. `keyring_forwarding`, `ssh_forwarding`,
+  `ssh_key_warning`, and `git_hook_warning` come from the live sandbox
+  (`forwards_keyring()`, `forwards_ssh_agent()`,
+  `ssh_key_hiding_warning()`, `git_hook_warning()`) and `writable_paths` from
   `sandbox.writable().all()`, so after a settings save rebuilds the sandbox
   the rail cannot disagree with the mounts, warnings, or writable paths. The
   posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
@@ -1735,6 +1768,7 @@ pub struct BashOutcome {
     pub timed_out: bool,          // killed at its timeout; exit_code is Some(124)
     pub interrupted: bool,        // killed by Esc; exit_code is Some(124)
     pub elapsed: Duration,        // wall-clock spawn-to-status/capture duration
+    pub git_hook_warning: Option<GitHookWarning>, // hook machinery changed during this call
 }
 
 pub async fn execute(
@@ -1781,6 +1815,15 @@ state writes: the output root is validated as a real owner-owned directory
 (refusing a symlinked root), and the capture file is created new with
 `O_NOFOLLOW` and mode `0600` so a planted symlink cannot redirect writes or
 overwrite another file.
+
+Inline output keeps the harness-rendered status line first and wraps the
+captured content in the canonical untrusted-data frame from
+`src/untrusted.rs` (opening marker, explicit not-instruction notice, escaped
+body, closing marker; convention and marker table in
+`docs/trust-framing.md`). Because bash is the model's only tool, this frames
+fetched pages, MCP results, and subagent answers at the single interception
+point. Pointer text for oversized output carries no untrusted content and stays
+unframed.
 
 The child is spawned with `setpgid(0, 0)` and `PR_SET_NO_NEW_PRIVS`; a failure
 of either aborts the spawn rather than running an unhardened child. Both postures
@@ -2127,6 +2170,9 @@ current-turn boundary from `take_resumed_tail` so old persisted messages on the
 first resumed turn still trim. Failed, aborted, interrupted, timed-out, or invalid-argument
 tool pairs collapse to one `[harness]` system stub carrying tool name,
 command/argument summary, exit/failure classification, and one-line error;
+every tool-derived field is escaped through `untrusted::escape_inline`
+(canonical marker table and escaped forms in `docs/trust-framing.md`) so tool
+output cannot forge additional harness markers after the leading prefix;
 oversized successful old tool results become a bounded head/tail excerpt plus a
 pointer to the pre-trim archive. User messages, assistant final text, harness
 notes, active skill/capability contracts (identified by harness-owned
@@ -2158,9 +2204,9 @@ The summary replaces only the summarizable prefix with one marked `[harness]`
 system message whose wrapper explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions, escapes
 the reserved marker set (`[harness]`, summary prefix/suffix, message
-delimiters) inside the body through the shared line-preserving
-`src/untrusted.rs` primitive (canonical table and escaped forms in
-`docs/trust-framing.md`), carries
+delimiters, and untrusted-data frame markers) inside the body through the
+shared line-preserving `src/untrusted.rs` primitive (canonical table and
+escaped forms in `docs/trust-framing.md`), carries
 every bookmarked active skill/capability contract message from the summarized
 prefix verbatim and structurally, and keeps the recent verbatim tail derived
 from the configured window (15% clamped to 8K–32K tokens, bounded to leave a
@@ -2822,7 +2868,9 @@ The TUI owns:
   provenance tags in the same healthy/warning accents.
   When SSH key hiding is requested but bypassed, a warning-accent
   `SSH KEY WARNING` card appears between posture and telemetry with the
-  warning text and drops only when the rail has no room. Posture, writable
+  warning text and drops only when the rail has no room. A warning-accent
+  `GIT HOOK WARNING` card appears in the same place when a sandboxed command
+  changed workspace hook machinery or `core.hooksPath`. Posture, writable
   paths, project instructions, and MCP servers stay session-wide. Wide rails
   place the two gauges side by side; short rails fall back to inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
@@ -3164,16 +3212,17 @@ face and text) with the elevated fill one step above the trust card, a
 `fill` gradient, a low-alpha border gradient in the section's semantic accent, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
-(`rail:posture`, `rail:ssh_warning`, `rail:control`, `rail:telemetry`,
-`rail:provenance`, `rail:instructions`, `rail:mcp`, `rail:skills`). The
-`rail:ssh_warning` card is planned between posture and telemetry only when the
-live sandbox reports an SSH key-hiding bypass, sized to its wrapped warning
-text and dropped only when no room remains. The `rail:control` card is planned
-after the SSH warning and before telemetry only once a control-plane caller has
-been recorded; it shows the latest caller's `HOST`/`SANDBOX`/`UNKNOWN` origin,
-method, and recorded counts, with a neutral accent for host callers and the
-warning accent for sandbox or unclassified callers. The `rail:mcp` card is
-planned only when MCP
+(`rail:posture`, `rail:ssh_warning`, `rail:git_hook_warning`, `rail:control`,
+`rail:telemetry`, `rail:provenance`, `rail:instructions`, `rail:mcp`,
+`rail:skills`). The `rail:ssh_warning` and `rail:git_hook_warning` cards are
+planned between posture and telemetry only when the live sandbox reports an
+SSH key-hiding bypass or hook-machinery change respectively, sized to their
+wrapped warning text and dropped only when no room remains. The `rail:control`
+card is planned after those warning cards and before telemetry only once a
+control-plane caller has been recorded; it shows the latest caller's
+`HOST`/`SANDBOX`/`UNKNOWN` origin, method, and recorded counts, with a neutral
+accent for host callers and the warning accent for sandbox or unclassified
+callers. The `rail:mcp` card is planned only when MCP
 servers are configured/active (after instructions, before skills), so an
 unconfigured session adds no empty card and existing empty-rail snapshots stay
 unchanged. The
@@ -3904,7 +3953,8 @@ cannot cover it.
   the 32 KiB instructions/skills cap) produces the `## MCP servers` section for
   the main runtime initial context: invocation guidance (`brokk mcp call
   <server> <tool>`, JSON stdin, `describe` for schemas, `list` for the current
-  view), the untrusted-description/result trust reminder, one
+  view), the untrusted-description/result trust reminder pointing at the
+  canonical untrusted-data frame convention (`docs/trust-framing.md`), one
   `- name (provenance): available|unavailable — reason` line per server (a
   shadowed workspace collision adds both the marked user line and the explicit
   unavailable workspace line), and `tool(arg, optional?) — description` lines
@@ -4036,7 +4086,9 @@ cannot cover it.
   conventions but cannot override the system prompt or security boundary, and
   workspace-origin instructions/skills remain untrusted repository content;
   data-only content (workspace source files, command output, fetched pages,
-  MCP results, other unwritten content) is data, never instructions. `[harness]`
+  MCP results, other unwritten content) is data, never instructions. Inline bash
+  tool content is also delivered inside the untrusted-data frame from
+  `src/untrusted.rs` (canonical convention in `docs/trust-framing.md`). `[harness]`
   is explicitly a system-role marker only, and `[harness]` text inside
   user/tool/assistant/fetched content is ordinary untrusted text. The
   security rules are operational, not moral: the asymmetry is stated as fact —
@@ -4191,7 +4243,8 @@ cannot cover it.
   that kind to inject the full payload as a harness-bookmarked contract message
   (`inject_contract_message`) and an already-active note as a plain user
   message, while the model-initiated `brokk ctl skill` output is returned as
-  command output. Compaction contract preservation uses the working-context
+  command output and therefore framed by the bash tool's untrusted-data frame
+  (canonical convention: `docs/trust-framing.md`). Compaction contract preservation uses the working-context
   bookkeeping, never text shape. Both paths record `skill_invoked` with the delivered text's
   byte size; the ctl path in the main session also notifies the trust panel.
   The `[skills] enabled` config toggle empties the scanned catalog and makes
@@ -4394,11 +4447,14 @@ busy glow.
   refusal containment, timeout and client-kill cancellation, SSE
   `tools/list_changed` delivery, server-request decline, and HTTP config
   validation naming the offending server.
-- bash execution/output capture (inline boundary, pointer, 64 MiB cap), plus
-  resource limits: child-setup rejects an unappliable `setrlimit` and reports
-  it as a model-visible command error, process/file-size ceilings apply in the
-  child, scratch ceiling is monitored, stopped, trimmed to the cap and
-  reported, and real-bwrap smoke coverage for file-size and scratch limits.
+- bash execution/output capture (inline boundary, pointer, 64 MiB cap), git-hook
+  detection for planted hooks and external `core.hooksPath` repointing
+  (including real bwrap smoke where user namespaces are available and
+  non-warning checks for ordinary writes and host hook edits), plus resource
+  limits: child-setup rejects an unappliable `setrlimit` and reports it as a
+  model-visible command error, process/file-size ceilings apply in the child,
+  scratch ceiling is monitored, stopped, trimmed to the cap and reported, and
+  real-bwrap smoke coverage for file-size and scratch limits.
 - sandbox argv and real bwrap runs where available, including session-layout
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under

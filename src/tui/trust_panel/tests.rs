@@ -13,6 +13,7 @@ fn info(posture: &str) -> TrustInfo {
         ssh_forwarding: false,
         keyring_forwarding: false,
         ssh_key_warning: None,
+        git_hook_warning: None,
         git_branch: "main".to_string(),
         instructions: Vec::new(),
         mcp_servers: Vec::new(),
@@ -278,6 +279,39 @@ fn rail_snapshot_ssh_key_hiding_bypass_warning() {
     assert!(flat.contains("~/.ssh"), "{text}");
     assert!(flat.contains("private keys are exposed"), "{text}");
     insta::assert_snapshot!("rail_ssh_key_hiding_bypass_warning", text);
+}
+
+fn with_git_hook_warning() -> TrustInfo {
+    let mut info = populated();
+    info.git_hook_warning = Some(crate::git_hooks::GitHookWarning::new(vec![
+        "new executable hook /work/.git/hooks/pre-commit".to_string(),
+    ]));
+    info
+}
+
+#[test]
+fn rail_snapshot_git_hook_change_warning() {
+    let info = with_git_hook_warning();
+    let text = draw(&info, 80, 70);
+    let flat = text
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(flat.contains("GIT HOOK WARNING"), "{text}");
+    assert!(flat.contains("Git hook machinery changed"), "{text}");
+    assert!(flat.contains(".git/hooks/pre-"), "{text}");
+    assert!(
+        flat.contains("review your hooks before running git"),
+        "{text}"
+    );
+    let area = Rect::new(0, 0, 80, 70);
+    let rail = plan(area, &info);
+    assert!(rail
+        .cards
+        .iter()
+        .any(|card| card.key == KEY_GIT_HOOK_WARNING));
+    insta::assert_snapshot!("rail_git_hook_change_warning", text);
 }
 
 #[test]

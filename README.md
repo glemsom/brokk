@@ -25,10 +25,13 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   sandbox). Enabled servers and compact tool signatures are delivered in the
   initial context message without inlining JSON schemas.
 - **Harness hardening**: host-owned session state writes refuse symlinks and
-  non-regular targets and create owner-only files; untrusted text is escaped
-  through one shared marker-escaping primitive (with a structural edit-validator
-  assertion that system messages cannot carry a forged `[harness]` prefix), and
-  compaction summaries are budgeted, escaped, and framed as untrusted derived
+  non-regular targets and create owner-only files; untrusted text, including
+  every tool-derived field of failed-tool trim stubs, is escaped through one
+  shared marker-escaping primitive (with a structural edit-validator
+  assertion that system messages cannot carry a forged `[harness]` prefix),
+  inline bash tool output is wrapped in an unclosable untrusted-data frame
+  (covering fetched pages, MCP results, and subagent answers), and compaction
+  summaries are budgeted, escaped, and framed as untrusted derived
   context; the prompt states explicit trust tiers; provider errors redact
   credentials; workspace `.mcp.json` and SSH key-hiding bypasses surface
   explicit warnings.
@@ -254,9 +257,14 @@ content (`AGENTS.md`/`CLAUDE.md`, workspace skills, and workspace `.mcp.json`
 servers) in the warning amber accent. Workspace content is untrusted
 repository input. When SSH key hiding is requested but bypassed (a writable
 path covers `~/.ssh` or lies inside it, or host `HOME` is unusable), an
-`SSH KEY WARNING` card appears directly below the posture card. CLI listings,
-JSON output, and the model-facing context keep the full-word labels (`user`,
-`workspace, untrusted`).
+`SSH KEY WARNING` card appears directly below the posture card. If a
+sandboxed command changes the repository's git hook machinery — planting or
+modifying hook files, or repointing `core.hooksPath` (including at a directory
+outside the repository) — a `GIT HOOK WARNING` card appears in the same area,
+and the change is also recorded as an in-session notice. Detection is
+advisory: it does not block ordinary workspace writes or host hook editing.
+CLI listings, JSON output, and the model-facing context keep the full-word
+labels (`user`, `workspace, untrusted`).
 
 ### Keyboard shortcuts
 
@@ -320,7 +328,10 @@ verbatim with hard newlines, including landing-page and padding rows.
   contracts (`mcp`, `subagents`, `web-fetch`) are model-only: they carry
   `user-invocable: false`, stay out of the `/` picker, and `/mcp` (or a
   user-authored skill with `user-invocable: false`) is refused on submission;
-  `disable-model-invocation: true` is the mirror-image model opt-out.
+  `disable-model-invocation: true` is the mirror-image model opt-out. Skill
+  activation output from `brokk ctl skill` travels through bash and is framed
+  like any other command output; the trust wording and framing convention live
+  in [`docs/trust-framing.md`](docs/trust-framing.md).
 - **Project instructions** are read once at startup from
   `~/.config/brokk/AGENTS.md` (or `$BROKK_INSTRUCTIONS`) and the workspace root
   `AGENTS.md`, falling back to `CLAUDE.md`. Each file is capped at 32 KiB with
@@ -400,7 +411,10 @@ outside the recent verbatim tail (roughly the last 15% of the window, clamped
 to 8,000–32,000 tokens) and outside the current turn. Old failed, aborted, or
 interrupted tool call/result pairs collapse into one short `[harness]` stub
 retaining the tool name, command/argument summary, failure classification, and
-one-line error; oversized old tool results become a bounded head/tail excerpt
+one-line error; every tool-derived field is escaped through the shared
+untrusted-text primitive (marker table and escaped forms:
+[`docs/trust-framing.md`](docs/trust-framing.md)) so output cannot forge a
+second harness marker; oversized old tool results become a bounded head/tail excerpt
 plus a pointer to the archived full history. User messages, assistant final
 replies, harness notes, active skill contract messages (tracked by harness
 bookkeeping, not inferred from text shape), tool-call/result pairing, and the
@@ -431,8 +445,10 @@ trigger uses the same budget. The single replacement summary message is a
 `[harness]` system message that explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions; summary
 text is escaped through the shared untrusted-text primitive so forged
-`[harness]` markers, summary prefixes/suffixes, and message delimiters cannot
-pass through (marker table and escaped forms: [`docs/trust-framing.md`](docs/trust-framing.md)).
+`[harness]` markers, summary prefixes/suffixes, message delimiters, and
+untrusted-data frame markers cannot pass through (marker table and escaped
+forms: [`docs/trust-framing.md`](docs/trust-framing.md)); framed tool results
+in the recent verbatim tail are kept unchanged.
 The harness system-role check additionally rejects any system message carrying
 a raw `[harness]` marker after its leading prefix, as a named validator
 violation. Refusal-like summaries are rejected
@@ -540,6 +556,17 @@ one of those XDG directories to `sandbox.extra_writable_paths` — for example
 `~/.cache` to keep Cargo builds — Brokk honors it instead and leaves that
 variable pointing at the host path. The unsafe posture does not redirect XDG
 variables; it inherits the host XDG environment unchanged.
+
+### Workspace git hooks
+
+The workspace is writable, including `.git`, so Brokk checks hook machinery
+around every sandboxed command. If a command plants or modifies a hook in the
+repository's hooks directory, or changes `core.hooksPath` (including pointing
+it at a directory outside the repository), Brokk records a warning, reports it
+in-session, and shows a `GIT HOOK WARNING` card in the trust rail. Writes are
+not blocked: legitimate host hook editing and normal repository tooling keep
+working, and the warning tells you to review hooks before running git outside
+the sandbox.
 
 ### Resource limits
 
@@ -726,7 +753,9 @@ unavailable). Available servers list their tools compactly as
 descriptions single-lined and truncated, bounded tool/argument signatures, and
 no JSON schemas. The section is capped at 4 KiB, allocates tool lines
 round-robin across servers (skipping an oversized line without stopping other
-servers), and points at `brokk mcp list <server>` when entries are omitted. A
+servers), and points at `brokk mcp list <server>` when entries are omitted. Its
+guidance also points at the untrusted-data frame convention
+([`docs/trust-framing.md`](docs/trust-framing.md)) for tool results. A
 shadowed workspace collision lists the marked user server and an explicit
 unavailable `workspace, untrusted` line. When no servers are enabled it says so
 explicitly without emitting MCP command guidance, and the static system prompt
@@ -752,6 +781,10 @@ workspace `.mcp.json` and toggle changes saved before the spawn. Probe failures
 during a refresh render as unavailable servers and never panic the session.
 
 ### Workspace `.mcp.json` trust boundary
+
+MCP tool results travel through `bash` and arrive inside the untrusted-data
+frame; the canonical framing convention is
+[`docs/trust-framing.md`](docs/trust-framing.md).
 
 Security caveats: user config is the trust boundary for configured servers.
 The host resolves only the host environment variable names listed in `env_from`

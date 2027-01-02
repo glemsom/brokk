@@ -434,6 +434,23 @@ fn active_trust_surfaces_ssh_key_hiding_bypass_from_live_sandbox() {
 }
 
 #[test]
+fn active_trust_surfaces_git_hook_warning_from_live_sandbox() {
+    let (deps, _config_path) = deps();
+    deps.sandbox
+        .record_git_hook_warning(crate::git_hooks::GitHookWarning::new(vec![
+            "core.hooksPath changed from unset to /tmp/evil".to_string(),
+        ]));
+    let app = App::new(deps);
+
+    let warning = app
+        .active_trust()
+        .git_hook_warning
+        .expect("trust rail must reflect the live sandbox hook warning");
+    assert!(warning.to_string().contains("core.hooksPath"));
+    assert!(warning.to_string().contains("/tmp/evil"));
+}
+
+#[test]
 fn active_trust_agrees_with_sandbox_posture_for_descendant_writable_ssh_path() {
     let (mut deps, _config_path) = deps();
     let home = tempfile::tempdir().unwrap();

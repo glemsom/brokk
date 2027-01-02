@@ -77,6 +77,17 @@ hiding is requested but cannot apply (a writable path covers `~/.ssh` or lies
 inside it, or host `HOME` is unusable), a bypass warning is logged and shown in
 the trust rail's `SSH KEY WARNING` card.
 
+## Git hook warning
+
+A warning raised when a sandboxed command changes a workspace repository's git
+hook machinery: adding, removing, or modifying hook entries in the default or
+configured hooks directory, or changing local `core.hooksPath` (including to a
+directory outside the repository). Detection snapshots the hook machinery
+before and after each `bash` call, ignores `.sample` files, and never blocks
+writes. The warning is surfaced in-session and in the trust rail's
+`GIT HOOK WARNING` card so model-planted hook code cannot execute on a later
+host-side git operation without the user being told.
+
 ## Session layout
 
 The session-state containment contract owned by `SessionLayout`: the
@@ -100,8 +111,10 @@ pages, MCP results, and other content the model did not write, which is never
 instructions). `[harness]` is a system-role marker only; matching text in
 other roles or fetched content is ordinary untrusted text. Untrusted text
 embedded in working context is escaped through the shared primitive so
-reserved markers cannot be mistaken for harness structure; the canonical
-marker table and escaped forms are in
+reserved markers cannot be mistaken for harness structure, and inline bash
+command output (including fetched pages, MCP results, and subagent answers) is
+delivered inside the untrusted-data frame so content cannot close its wrapper;
+the canonical marker table, escaped forms, and frame convention are in
 [`docs/trust-framing.md`](docs/trust-framing.md).
 
 ## Token calibration
@@ -149,7 +162,9 @@ maintenance inside this zone.
 ## Context maintenance
 
 Harness-owned upkeep of a runtime's working context: a deterministic trim of
-old failed tool calls and oversized tool results into bounded stubs/excerpts,
+old failed tool calls and oversized tool results into bounded stubs/excerpts
+(tool name, command/argument summary, classification, and error line in each
+failed-tool stub are escaped through the shared untrusted-text primitive),
 followed by guarded task-focused compaction when needed, with notices and
 append-only audit events. Compaction summary input is budgeted by token
 priority, and its replacement is escaped through the shared untrusted-text
