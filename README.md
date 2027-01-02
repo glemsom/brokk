@@ -25,10 +25,13 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   sandbox). Enabled servers and compact tool signatures are delivered in the
   initial context message without inlining JSON schemas.
 - **Harness hardening**: host-owned session state writes refuse symlinks and
-  non-regular targets and create owner-only files; compaction summaries are
-  budgeted, escaped, and framed as untrusted derived context; the prompt states
-  explicit trust tiers; provider errors redact credentials; workspace `.mcp.json`
-  and SSH key-hiding bypasses surface explicit warnings.
+  non-regular targets and create owner-only files; untrusted text is escaped
+  through one shared marker-escaping primitive (with a structural edit-validator
+  assertion that system messages cannot carry a forged `[harness]` prefix), and
+  compaction summaries are budgeted, escaped, and framed as untrusted derived
+  context; the prompt states explicit trust tiers; provider errors redact
+  credentials; workspace `.mcp.json` and SSH key-hiding bypasses surface
+  explicit warnings.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
   `.agents/skills/<name>/SKILL.md`.
 
@@ -37,6 +40,8 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **User guide** — this README.
 - **Domain vocabulary** — [`GLOSSARY.md`](GLOSSARY.md).
 - **Implementation contract** — [`docs/architecture.md`](docs/architecture.md).
+- **Trust framing and untrusted-text escaping** —
+  [`docs/trust-framing.md`](docs/trust-framing.md).
 - **Architecture decisions** — [`docs/adr/`](docs/adr/).
 - **Manual terminal acceptance** — [`docs/kitty-smoke.md`](docs/kitty-smoke.md).
 - **Contributor workflow** — [`AGENTS.md`](AGENTS.md).
@@ -242,14 +247,15 @@ servers) in the healthy green accent, while `[W]` marks workspace/repository
 content (`AGENTS.md`/`CLAUDE.md`, workspace skills, and workspace `.mcp.json`
 servers) in the warning amber accent. Workspace content is untrusted
 repository input. When SSH key hiding is requested but bypassed (a writable
-path covers `~/.ssh`, or host `HOME` is unusable), an `SSH KEY WARNING` card
-appears directly below the posture card. If a sandboxed command changes the
-repository's git hook machinery — planting or modifying hook files, or
-repointing `core.hooksPath` (including at a directory outside the repository)
-— a `GIT HOOK WARNING` card appears in the same area, and the change is also
-recorded as an in-session notice. Detection is advisory: it does not block
-ordinary workspace writes or host hook editing. CLI listings, JSON output, and the
-model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
+path covers `~/.ssh` or lies inside it, or host `HOME` is unusable), an
+`SSH KEY WARNING` card appears directly below the posture card. If a
+sandboxed command changes the repository's git hook machinery — planting or
+modifying hook files, or repointing `core.hooksPath` (including at a directory
+outside the repository) — a `GIT HOOK WARNING` card appears in the same area,
+and the change is also recorded as an in-session notice. Detection is
+advisory: it does not block ordinary workspace writes or host hook editing.
+CLI listings, JSON output, and the model-facing context keep the full-word
+labels (`user`, `workspace, untrusted`).
 
 ### Keyboard shortcuts
 
@@ -272,7 +278,8 @@ model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
 | `Alt+Left` / `Alt+Right` | Move keyboard focus across transcript controls (links, copy, expand/collapse, images) |
 | `Ctrl+V` | Request an image from the terminal clipboard (Kitty `OSC 5522`) |
 | `Ctrl+X` | Remove the most recently attached image |
-| `/` (empty composer, main tab) | Open the skill picker |
+| `/` (empty composer, main tab) | Open the skill picker (frozen catalog) |
+| `/refresh-skills` (main tab) | Rescan skill files and broadcast the updated catalog |
 | `@` | File/folder autocomplete in the composer |
 
 Mouse wheel scrolls the active transcript even while an overlay is open.
@@ -299,9 +306,15 @@ verbatim with hard newlines, including landing-page and padding rows.
   Enter runs it from either.
 - **Skills** live in `~/.agents/skills/<name>/SKILL.md` (user) and
   `<workspace>/.agents/skills/<name>/SKILL.md` (workspace). Workspace skills
-  shadow same-named user skills. Open `/` to rescan and pick one; the first
-  activation inserts the canonical skill payload as its own context message,
-  and later activations return a short already-active note unless
+  shadow same-named user skills. The catalog is scanned once at session start
+  and stays frozen: opening `/` does not rescan, so a skill file written during
+  the session does not enter the catalog or become activatable until you
+  explicitly refresh skills with `/refresh-skills`, the `/` picker's
+  `refresh-skills` built-in row, or the Ctrl+K `Refresh skills` command. Refresh
+  rescans both roots, updates live runtimes at their next turn boundary, and
+  keeps active skill contracts and their already-active bookkeeping intact. The
+  first activation inserts the canonical skill payload as its own context
+  message, and later activations return a short already-active note unless
   `brokk ctl skill --force <name>` is used. The embedded builtin capability
   contracts (`mcp`, `subagents`, `web-fetch`) are model-only: they carry
   `user-invocable: false`, stay out of the `/` picker, and `/mcp` (or a
@@ -416,8 +429,12 @@ truncation and an explicit truncation/omission notice; every maintenance
 trigger uses the same budget. The single replacement summary message is a
 `[harness]` system message that explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions; summary
-text is escaped so forged `[harness]` markers, summary prefixes/suffixes, and
-message delimiters cannot pass through. Refusal-like summaries are rejected
+text is escaped through the shared untrusted-text primitive so forged
+`[harness]` markers, summary prefixes/suffixes, and message delimiters cannot
+pass through (marker table and escaped forms: [`docs/trust-framing.md`](docs/trust-framing.md)).
+The harness system-role check additionally rejects any system message carrying
+a raw `[harness]` marker after its leading prefix, as a named validator
+violation. Refusal-like summaries are rejected
 even when they contain Markdown headings. Active skill/capability contract
 messages from the summarized prefix are carried through structurally and
 verbatim using harness-owned working-context bookkeeping. Compaction output
@@ -534,7 +551,33 @@ not blocked: legitimate host hook editing and normal repository tooling keep
 working, and the warning tells you to review hooks before running git outside
 the sandbox.
 
+### Resource limits
+
+Every sandboxed `bash` call runs with resource ceilings applied in the child
+setup path before exec:
+
+- at most 4,096 processes (`RLIMIT_NPROC`),
+- at most 256 MiB per written file (`RLIMIT_FSIZE`),
+- no core dumps (`RLIMIT_CORE`), and
+- at most 512 MiB total in the session scratch directory — the host directory
+  behind the sandbox's shared `/tmp` (enforced by the host while the command
+  runs and checked again after it exits, independent of the per-command
+  limits).
+
+The limits are documented in the `bash` tool description and shown in the
+command status line when they bite. A file-size limit kill is reported as
+`file size limit exceeded`; an over-cap scratch directory stops the command,
+removes files from scratch largest-first until it is back under the 512 MiB
+cap (without following symlinks), logs a warning, and reports
+`scratch directory limit exceeded`. A limit that cannot be applied fails
+closed: the command does not run, the failure is logged, and the model sees a
+command error rather than an unhardened or crashing harness. Because
+`RLIMIT_NPROC` is per user, a host account already above 4,096 tasks will fail
+this setup closed rather than raising the limit.
+
 ### SSH agent
+
+`bash` commands do not reach your SSH agent unless you opt in:
 
 - Set `sandbox.forward_ssh_agent = true` or launch with `--ssh-agent`.
 - Or set `sandbox.ssh_agent_socket` to a dedicated agent socket; this enables
@@ -559,13 +602,14 @@ skipped. Set `sandbox.shadow_ssh_config = false` to disable the copy.
 `sandbox.hide_ssh_keys` is on by default (see
 [ADR-0003](docs/adr/0003-hide-ssh-keys-from-sandbox.md)). Bubblewrap mounts a
 tmpfs over `$HOME/.ssh` so private keys do not exist inside the sandbox, then
-shadows only the non-secret files ssh needs — `config`, `known_hosts`, and
-`*.pub` public keys — read-only over it. Creating or copying keys must happen
-outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
+shadows only the non-secret regular files ssh needs — `config`,
+`known_hosts`, and `*.pub` public keys — read-only over it. Symlinked and other
+non-regular `~/.ssh` entries are skipped, never copied through. Creating or
+copying keys must happen outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
 false`. If hiding is requested but cannot apply because a configured writable
-path covers `~/.ssh` or host `HOME` is unusable, Brokk logs a warning at
-startup and shows an `SSH KEY WARNING` card in the trust rail instead of
-silently exposing private keys.
+path covers `~/.ssh` or lies inside it, or host `HOME` is unusable, Brokk logs
+a warning at startup and shows an `SSH KEY WARNING` card in the trust rail
+instead of silently exposing private keys.
 
 ### Keyring forwarding
 
@@ -768,7 +812,8 @@ workspace server row.
   non-regular targets and create owner-only files.
   - `tmp/` — host-side backing directory for the sandbox's shared `/tmp`
     scratch tree (subagents share the main session's tree); this is the only
-    session subdirectory mounted writable.
+    session subdirectory mounted writable, and it is capped at 512 MiB (files
+    may be removed when a command exceeds the ceiling).
   - `transcript.jsonl` — append-only audit transcript; every event carries a
     `turn` index, so one user message and everything it triggered (tool calls,
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.

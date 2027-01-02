@@ -338,6 +338,16 @@ fn type_text(app: &mut App, text: &str) {
     }
 }
 
+fn write_workspace_skill(app: &App, name: &str, description: &str) {
+    let dir = app.deps.workspace.join(".agents/skills").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::skills::SKILL_FILE),
+        format!("---\nname: {name}\ndescription: {description}\n---\n\nBody for {name}.\n"),
+    )
+    .unwrap();
+}
+
 fn autocomplete_app(dir: &std::path::Path) -> App {
     let mut app = sample_app();
     app.input.autocomplete = Autocomplete::new(dir);
@@ -3396,22 +3406,33 @@ fn picker_lists_the_compact_built_in_ahead_of_the_skills() {
             .builtins
             .iter()
             .any(|row| { row.name == crate::tui::COMPACT_PICKER_NAME }),
-        "the built-in row is listed: {:?}",
+        "the compact built-in row is listed: {:?}",
+        app.input.picker.builtins
+    );
+    assert!(
+        app.input
+            .picker
+            .builtins
+            .iter()
+            .any(|row| { row.name == crate::tui::REFRESH_SKILLS_PICKER_NAME }),
+        "the refresh built-in row is listed: {:?}",
         app.input.picker.builtins
     );
     assert!(
         app.input.picker.selected_is_builtin(),
-        "the built-in row leads the list"
+        "the built-in rows lead the list"
     );
     assert_eq!(
         app.input.picker.row_count(),
         app.input.picker.builtins.len() + app.input.picker.matches.len()
     );
 
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    for _ in 0..app.input.picker.builtins.len() {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    }
     assert!(
         !app.input.picker.selected_is_builtin(),
-        "Down reaches the first skill past the built-in row"
+        "Down reaches the first skill past every built-in row"
     );
 }
 
@@ -3459,6 +3480,215 @@ fn palette_lists_manual_compaction_as_a_command() {
         .unwrap();
     assert_eq!(hit.entry.action, AppAction::Compact);
     assert_eq!(hit.entry.shortcut, "/compact");
+}
+
+#[test]
+fn opening_the_picker_does_not_scan_but_the_refresh_builtin_rescans() {
+    let mut app = app_with_fixture_skill();
+    write_workspace_skill(&app, "review", "Review a change");
+
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    let names: Vec<&str> = app
+        .input
+        .picker
+        .matches
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["deploy"],
+        "opening the picker must not pick up skills created mid-session"
+    );
+    assert!(app.resolve_skill("review").is_none());
+
+    for ch in crate::tui::REFRESH_SKILLS_PICKER_NAME.chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::None);
+    assert!(!app.input.picker.open);
+    assert_eq!(
+        app.status.as_ref().map(|status| status.text.as_str()),
+        Some("skills refreshed")
+    );
+    assert!(app.resolve_skill("review").is_some());
+    assert!(app.input.picker.matches.is_empty());
+
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    let names: Vec<&str> = app
+        .input
+        .picker
+        .matches
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["deploy", "review"]);
+}
+
+#[test]
+fn palette_lists_refresh_skills_and_dispatches_rescan() {
+    let mut app = app_with_fixture_skill();
+    write_workspace_skill(&app, "review", "Review a change");
+
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    let hit = app
+        .input
+        .palette
+        .matches
+        .iter()
+        .find(|hit| hit.entry.label == "Refresh skills")
+        .expect("refresh skills palette entry");
+    assert_eq!(hit.entry.action, AppAction::RefreshSkills);
+    assert_eq!(hit.entry.shortcut, "/refresh-skills");
+
+    type_text(&mut app, "refresh skills");
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::None);
+    assert!(!app.input.palette.open);
+    assert!(app.resolve_skill("review").is_some());
+}
+
+#[test]
+fn slash_refresh_skills_rescans_and_is_main_tab_only() {
+    let mut app = app_with_fixture_skill();
+    write_workspace_skill(&app, "review", "Review a change");
+
+    app.handle_paste(crate::tui::REFRESH_SKILLS_COMMAND);
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::None);
+    assert!(app.resolve_skill("review").is_some());
+    assert!(app.composer.is_empty());
+
+    let info = subagent_info(&app, "job-refresh", "follow up");
+    app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+    app.activate_tab(1);
+    app.tabs[1].session_mut().set_cancel_for_test(None);
+    write_workspace_skill(&app, "extra", "Extra skill");
+    app.handle_paste(crate::tui::REFRESH_SKILLS_COMMAND);
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_submit(&action, crate::tui::REFRESH_SKILLS_COMMAND);
+    assert!(app.resolve_skill("extra").is_none());
+}
+
+#[tokio::test]
+async fn model_created_skill_stays_out_until_explicit_refresh_broadcasts() {
+    let mut app = app_with_fixture_skill();
+    app.deps.system_prompt = crate::prompt::system_prompt(&app.deps.workspace, &app.deps.sandbox);
+    let provider = RequestRecordingProvider::new();
+    let factory_provider = provider.clone();
+    app.deps.provider_factory =
+        Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+    let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+    let mut run_turn = async |app: &mut App, prompt: &str| {
+        app.start_turn(prompt.to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+    };
+
+    run_turn(&mut app, "first prompt").await;
+
+    write_workspace_skill(&app, "review", "Review a change");
+    app.open_skill_picker();
+    assert!(
+        !app.input
+            .picker
+            .matches
+            .iter()
+            .any(|skill| skill.name == "review"),
+        "a model-created skill must not enter the picker mid-session"
+    );
+    assert!(app.resolve_skill("review").is_none());
+    assert!(!app.deps.skills.read().unwrap().catalog().contains("review"));
+    app.input.picker.close();
+
+    run_turn(&mut app, "second prompt").await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1]
+        .messages
+        .iter()
+        .any(|message| message.content.contains("review — Review a change")));
+
+    app.handle_paste(crate::tui::REFRESH_SKILLS_COMMAND);
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(app.resolve_skill("review").is_some());
+
+    run_turn(&mut app, "third prompt").await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let notes: Vec<_> = requests[2]
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == crate::provider::Role::System
+                && message.content.contains("skills catalog updated")
+        })
+        .collect();
+    assert_eq!(notes.len(), 1, "{:?}", requests[2].messages);
+    assert!(notes[0].content.contains("review — Review a change"));
+}
+
+#[tokio::test]
+async fn explicit_refresh_preserves_active_skill_contract_and_dedup() {
+    let mut app = app_with_fixture_skill();
+    let skill = app.resolve_skill("deploy").unwrap();
+    let payload = skill.activation_payload();
+    let note = skill.already_active_note();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+    app.invoke_skill(skill.clone(), String::new(), &tx).unwrap();
+    while let Some((_, event)) = rx.recv().await {
+        if matches!(event, AgentEvent::Done) {
+            break;
+        }
+    }
+
+    write_workspace_skill(&app, "review", "Review a change");
+    app.apply_command(AppAction::RefreshSkills);
+
+    assert!(app.resolve_skill("review").is_some());
+    let deploy = app
+        .resolve_skill("deploy")
+        .expect("active contract's skill stays resolvable");
+    assert_eq!(deploy.activation_key(), skill.activation_key());
+    assert_eq!(
+        deploy
+            .deliver_activation(
+                app.deps.session.skill_activations(),
+                false,
+                |_| Ok::<(), ()>(())
+            )
+            .unwrap(),
+        note,
+        "the active identity survives the refresh"
+    );
+    let history = app.tabs[0]
+        .transcript_snapshot()
+        .runtime()
+        .as_ref()
+        .unwrap()
+        .history();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|message| message.content == payload)
+            .count(),
+        1,
+        "the active contract message stays in the working context"
+    );
 }
 
 #[test]
@@ -4356,7 +4586,7 @@ fn ctrl_k_opens_the_palette_and_esc_dismisses_it() {
     let action = app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
     assert_eq!(action, AppAction::None);
     assert!(app.input.palette.open);
-    assert_eq!(app.input.palette.matches.len(), 16);
+    assert_eq!(app.input.palette.matches.len(), 17);
     assert!(app.composer.is_empty());
 
     let action = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -10579,7 +10809,7 @@ fn saving_auto_close_applies_to_the_next_completion_without_restart() {
 }
 
 #[test]
-fn a_catalog_rescan_leaves_the_stable_system_prompt_untouched() {
+fn a_catalog_refresh_leaves_the_stable_system_prompt_untouched() {
     let mut app = sample_app();
     app.deps.instructions =
         crate::instructions::InstructionSet::from_files(vec![crate::instructions::Instructions {
@@ -10589,11 +10819,11 @@ fn a_catalog_rescan_leaves_the_stable_system_prompt_untouched() {
         }]);
     let before = app.deps.system_prompt.clone();
 
-    app.open_skill_picker();
+    app.refresh_skills();
 
     assert_eq!(
         app.deps.system_prompt, before,
-        "a catalog rescan must not rewrite the stable system prompt"
+        "a catalog refresh must not rewrite the stable system prompt"
     );
     assert!(
         !app.deps
@@ -10844,14 +11074,8 @@ async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_ca
         .content
         .contains("review — Review a change"));
 
-    let review = app.deps.workspace.join(".agents/skills/review");
-    std::fs::create_dir_all(&review).unwrap();
-    std::fs::write(
-        review.join(crate::skills::SKILL_FILE),
-        "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
-    )
-    .unwrap();
-    app.open_skill_picker();
+    write_workspace_skill(&app, "review", "Review a change");
+    app.apply_command(AppAction::RefreshSkills);
 
     // The existing subagent runtime receives the new catalog as a note at
     // its next turn boundary, without a system-prompt rewrite.
@@ -11015,8 +11239,8 @@ async fn first_tui_request_has_one_initial_context_message_and_rescan_keeps_syst
     }
     let first_system = provider.requests()[0].system.clone();
 
-    // A catalog rescan between turns must not rewrite the system prompt.
-    app.open_skill_picker();
+    // A catalog refresh between turns must not rewrite the system prompt.
+    app.refresh_skills();
     app.start_turn("second prompt".to_string(), &tx).unwrap();
     while let Some((index, event)) = rx.recv().await {
         let done = matches!(event, AgentEvent::Done);
@@ -11116,19 +11340,13 @@ async fn mid_session_catalog_update_note_is_delivered_at_the_next_turn_without_s
     // Turn 1 delivers the initial context with the deploy catalog.
     run_turn(&mut app, "first prompt").await;
 
-    // An unchanged rescan adds no note on turn 2.
-    app.open_skill_picker();
+    // An unchanged refresh adds no note on turn 2.
+    app.refresh_skills();
     run_turn(&mut app, "second prompt").await;
 
-    // Add a new skill, rescan via the picker, then start turn 3.
-    let review = app.deps.workspace.join(".agents/skills/review");
-    std::fs::create_dir_all(&review).unwrap();
-    std::fs::write(
-        review.join(crate::skills::SKILL_FILE),
-        "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
-    )
-    .unwrap();
-    app.open_skill_picker();
+    // Add a new skill, refresh explicitly, then start turn 3.
+    write_workspace_skill(&app, "review", "Review a change");
+    app.refresh_skills();
     run_turn(&mut app, "third prompt").await;
 
     let requests = provider.requests();
@@ -11270,7 +11488,7 @@ async fn mcp_catalog_update_note_is_delivered_independently_at_turn_boundaries()
         "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
     )
     .unwrap();
-    app.open_skill_picker();
+    app.apply_command(AppAction::RefreshSkills);
     run_turn(&mut app, "fifth prompt").await;
 
     let requests = provider.requests();

@@ -137,7 +137,7 @@ impl AgentRuntime {
     /// Records the latest skills catalog without mutating history or the
     /// system prompt.
     ///
-    /// Safe to call during a rescan or while a turn is running: the runtime
+    /// Safe to call after an explicit refresh or while a turn is running: the runtime
     /// compares the new catalog with the last delivered one at the next turn
     /// boundary and appends one compact harness note only when they differ.
     pub fn set_skill_catalog(&self, catalog: impl Into<String>) {

@@ -1455,7 +1455,7 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
     let first = manager.spawn("first job".to_string(), None).unwrap();
     manager.wait(&first.id).await.unwrap();
 
-    // Rescan after adding a skill; the next spawn must use the updated
+    // Refresh after adding a skill; the next spawn must use the updated
     // shared catalog rather than the startup snapshot.
     let review = tmp.path().join("workspace/.agents/skills/review");
     std::fs::create_dir_all(&review).unwrap();
@@ -1467,7 +1467,7 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
     skills
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .scan();
+        .refresh();
     let second = manager.spawn("second job".to_string(), None).unwrap();
     manager.wait(&second.id).await.unwrap();
 

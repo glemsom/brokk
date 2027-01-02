@@ -37,6 +37,7 @@ mod tool_record;
 pub mod transcript;
 pub mod tui;
 mod turn;
+pub mod untrusted;
 pub mod working_context;
 
 pub use config::Config;

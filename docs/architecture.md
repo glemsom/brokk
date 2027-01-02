@@ -54,12 +54,13 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, vision-gate, provenance checks, and harness-owned replacement validation |
+| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, and raw harness-marker detection for validation |
+| `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, forged-harness-prefix, vision-gate, provenance checks, and harness-owned replacement validation |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/tool_record.rs` | per-call tool bookkeeping seam: announces a tool call (started event + transcript), allocates its capture sequence, and finishes it (transcript result, working-context append, finished event) exactly once, in one order |
 | `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, malformed tool-argument repair, retry disposition, and the `MaintenanceHost` adapter over runtime state; maintenance orchestration is delegated to `src/maintenance.rs` |
-| `src/compaction.rs` | pure compaction planner over harness-owned active-contract indices, task-focused summary contract, budgeted/prioritised summary input builder, escaped untrusted-context summary formatter, refusal/size validation |
+| `src/compaction.rs` | pure compaction planner over harness-owned active-contract indices, task-focused summary contract, budgeted/prioritised summary input builder, untrusted-context summary formatter (escaped through `src/untrusted.rs`), refusal/size validation |
 | `src/estimator.rs` | token estimates, provider-usage `TokenCalibration` factor (bounded/default-identity), calibrated context estimate, shared `ContextSize` measurement/savings, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/pricing.rs` | optional per-model token price table and cost estimate |
@@ -67,7 +68,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/failure.rs` | pure failed-round recovery rule table (overflow compaction, tool-call repair, bounded backoff) consumed by the turn loop; async recovery actions are driven by `src/turn.rs` through `src/maintenance.rs` |
 | `src/prompt.rs`, `templates/` | versioned system prompt template, single-pass sanitising renderer, trust-tier contract, initial-context renderer |
 | `templates/builtin-skills/` | embedded `SKILL.md` capability contracts (non-overwritable) |
-| `src/skills.rs` | skill loader, frontmatter, catalog, trust-labelled activation payload, delivery-kind bookkeeping, embedded builtin skills |
+| `src/skills.rs` | skill loader frozen at session start with explicit refresh, frontmatter, catalog, trust-labelled activation payload, delivery-kind bookkeeping, embedded builtin skills |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, advisory/untrusted provenance rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
@@ -82,7 +83,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/replay.rs` | resume transcript replay: persisted transcript events converted to agent events and applied to the main tab before the first draw, with a resume notice and a 200-event cap |
 | `src/tui/theme.rs` | fixed brand palette and style constructors shared by every surface |
 | `src/tui/palette.rs` | `Ctrl+K` command palette |
-| `src/tui/skill_picker.rs` | composer `/` skill picker |
+| `src/tui/skill_picker.rs` | composer `/` skill picker over the frozen catalog, with the explicit refresh built-in row |
 | `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
 | `src/tui/settings.rs` | settings overlay for non-secret configuration, including explicit workspace `.mcp.json` confirmation warning |
@@ -1263,18 +1264,27 @@ impl EditValidator {
 ```
 
 `validate_decoded` rejects decoded messages containing a `Role::System` message
-whose content does not start with the `[harness]` prefix or, when `vision` is
-false, any image attachments. `validate_provenance` requires the candidate
+whose content does not start with the `[harness]` prefix, rejects any
+system-role message whose content carries another raw `[harness]` marker
+(ASCII case-insensitive) after that leading prefix with the named
+`UntrustedAfterHarnessMarker` violation, and rejects image attachments when
+`vision` is false. The forged-prefix assertion is the structural enforcement of
+the trust ladder: only the escaping primitive in `src/untrusted.rs` (canonical
+marker table and escaped forms in `docs/trust-framing.md`) may place
+untrusted-derived text after a harness marker, and its escaped form
+(`\[harness\]`) remains accepted. `validate_provenance` requires the candidate
 user-message multiset to equal the prior one (no removals, rewrites, or
 additions), requires candidate system messages to be a sub-multiset of prior
 system messages (existing harness notes may be kept or dropped, not
 fabricated), and enforces symmetric tool-call/result pairing: both orphaned
 `Role::Tool` results and assistant tool calls without matching results are
 rejected, while paired assistant-tool pruning remains allowed. The `[harness]`
-prefix is a policy heuristic over decoded messages, not a security boundary.
-`validate_harness_replacement` is the harness-owned replacement path used by
-trim: it enforces decoded-message rules (every system message is
-`[harness]`-prefixed and vision gating), exact user-message coverage, and
+prefix is a structural policy over decoded messages rather than a cryptographic
+boundary; the prefix-integrity assertion keeps untrusted-derived text from
+forging it. `validate_harness_replacement` is the harness-owned replacement
+path used by trim: it enforces decoded-message rules (every system message is
+`[harness]`-prefixed with no forged second marker, plus vision gating), exact
+user-message coverage, and
 symmetric tool-call/result pairing, while allowing the harness to add or
 replace its own `[harness]` notes rather than requiring them to match an
 existing note. `validate_compaction_replacement` is the compaction-aware mode:
@@ -1386,6 +1396,9 @@ impl Sandbox {
     pub fn writable(&self) -> &WritablePaths;
     pub fn tmp_source(&self) -> &Path;                  // host source bound at /tmp
     pub fn tmp_env(&self) -> &Path;                     // /tmp/<session-dir-basename>
+    pub fn resource_limits(&self) -> &ResourceLimits;
+    pub fn child_limits(&self) -> &[ResourceLimit];
+    pub fn with_resource_limits(&self, limits: ResourceLimits) -> Self;
     pub fn describe_paths(&self) -> String;
     pub fn share_net(&self) -> bool;                 // currently always true
     pub fn brokk_exe(&self) -> &Path;
@@ -1405,6 +1418,20 @@ pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh"; // shadow copy of host /etc
 pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
 pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
+
+pub const DEFAULT_MAX_PROCESSES: u64 = 4_096;          // RLIMIT_NPROC
+pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024; // RLIMIT_FSIZE
+pub const DEFAULT_SCRATCH_LIMIT_BYTES: u64 = 512 * 1024 * 1024; // session scratch
+
+pub struct ResourceLimit { pub resource: libc::__rlimit_resource_t, pub soft: u64, pub hard: u64 }
+pub struct ResourceLimits {
+    pub max_processes: u64,
+    pub max_file_size_bytes: u64,
+    pub scratch_bytes: u64,
+}
+impl ResourceLimits {
+    pub fn child_limits(&self) -> Vec<ResourceLimit>;
+}
 ```
 
 Sandbox construction consumes the session's `SessionLayout` as its single
@@ -1466,6 +1493,31 @@ forwarded to the sandbox so tools use the path the user made writable (for
 example `~/.cache` for persistent Cargo builds). The unsafe posture does not
 redirect XDG variables; it inherits the host XDG environment naturally.
 
+Resource limits are sandbox-owned structure (`ResourceLimits` on `Sandbox`),
+with defaults applied to every posture and a `with_resource_limits` seam for
+tests and embedders. `bash::execute` applies the derived `ResourceLimit` list
+in the existing child-setup `pre_exec` hook (with `RLIMIT_CORE` at zero),
+setting soft and hard equal so the child cannot raise a limit back up. A
+`setrlimit` failure aborts the spawn (fail closed) and is returned as a
+model-visible command-error `BashOutcome` with exit code 1, not a harness
+error; the failure is logged. The file-size limit is reported in the status
+line as `file size limit exceeded` whether the parent sees `SIGXFSZ` or the
+shell converts it to exit code 153. On hosts whose account already exceeds
+`RLIMIT_NPROC`, child setup fails closed rather than raising the limit.
+
+The session scratch ceiling is enforced independently of per-command limits
+because the fillable resource is the directory, not any one process: the host
+samples total regular-file bytes under the layout's scratch directory every
+25 ms while a command runs, checks again before and after execution, and on
+breach kills the process group, removes files largest-first (using
+`symlink_metadata`, never following symlinks) until the total is back under
+the cap, logs a warning with removed bytes, and reports `scratch directory
+limit exceeded` in the command status with exit code 1. Overshoot between
+samples is bounded by the poll interval and is reclaimed before the call
+returns, so the host volume is not left filled. The command status line and
+`bash` tool description carry the active limits so the model and user see them
+at the point they bite.
+
 Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
 Keyring forwarding section below for the runtime and lifetime contract.
 
@@ -1520,9 +1572,9 @@ with "Bad owner or permissions". The fix is a shadow copy, not an env var:
 - At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
   `shadow-etc-ssh` under the private session directory as the user, then the
   copy is bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is
-  not bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
-  `*.pub` shadowed read-only over it (SSH key hiding below), so ssh works as if
-  the user were running it.
+  not bound as-is: it is covered by a tmpfs with regular non-symlinked
+  `config`, `known_hosts`, and `*.pub` files shadowed read-only over it (SSH
+  key hiding below), so ssh works as if the user were running it.
 - Only client-side config is copied; `ssh_host_*key` files are skipped
   (unreadable and unused by a client). Symlinks are materialized as regular
   files — ssh `lstat`s config files and rejects ones it does not own, and the
@@ -1549,8 +1601,12 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - The non-secret files ssh needs are shadowed read-only over the tmpfs, using
   the same private session-directory shadow area and construction-time copy as
   `shadow-etc-ssh`: `~/.ssh/config`, `~/.ssh/known_hosts`, and `*.pub` public
-  keys. Public keys are kept deliberately: they are public by definition and
-  needed for commit signing.
+  keys. Only genuine regular files are copied: entry safety is decided with
+  `lstat` and the copy opens the source with `O_NOFOLLOW`, so symlinked and
+  other non-regular entries are skipped even when named like a safe SSH file.
+  (This differs from `/etc/ssh`, where symlinks are deliberately materialized.)
+  Public keys are kept deliberately: they are public by definition and needed
+  for commit signing.
 - The rationale is the division of labor with SSH-agent forwarding: the agent
   provides authentication as a signing oracle that never exposes key bytes.
   With hiding on, an injected or prompt-compromised agent can still USE the
@@ -1558,8 +1614,9 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - Creating keys (`ssh-keygen`) must happen outside the sandbox.
 - `sandbox.hide_ssh_keys = false` restores the old behavior — `~/.ssh` bound
   as before, private keys readable — as an escape hatch. Hiding also steps
-  aside when a configured writable path covers `~/.ssh` (a writable bind there
-  would hand the keys back) or when the host `HOME` is missing, relative, or
+  aside when a configured writable path covers `~/.ssh` or lies inside it (a
+  covering bind shadows the tmpfs; a bind inside it lands over the tmpfs and
+  re-exposes the keys), or when the host `HOME` is missing, relative, or
   otherwise unusable, so there is no path a tmpfs could cover.
 - A bypass of requested hiding is reported as an `SshKeyHidingWarning`
   (`WritablePath(path)` or `UnusableHome`): sandbox construction logs
@@ -1727,14 +1784,30 @@ pub fn format_elapsed(elapsed: Duration) -> String;
 pub const INLINE_CAP_BYTES: usize = 32 * 1024;
 pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
+pub const LIMIT_EXIT_CODE: i32 = 1;
+
+pub fn apply_child_limits(limits: &[ResourceLimit]) -> std::io::Result<()>;
 ```
 
 The `bash` tool schema requires `description` and carries the writing guidance:
 one plain-language sentence in the user's language and active voice, ~5-10
 words, saying what the command does without echoing flags, paths, or command
-text, with worked examples. Missing model descriptions are tolerated as `""`;
-`TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
-transcripts deserialize.
+text, with worked examples. Its tool description also states the resource
+limits (4,096 processes, 256 MiB per file, 512 MiB shared scratch) so the model
+knows the ceilings before a command hits them. Missing model descriptions are
+tolerated as `""`; `TranscriptEvent::ToolCall.description` also defaults to
+`""` so pre-description transcripts deserialize.
+
+Child setup applies the sandbox's resource limits after process-group setup
+and `PR_SET_NO_NEW_PRIVS`: `apply_child_limits` issues each `setrlimit` with
+soft equal to hard and returns an error if any fails, which makes the spawn
+fail closed. A spawn/setup failure is converted into an inline command-error
+`BashOutcome` (exit code `LIMIT_EXIT_CODE`, `error:` text, logged) so the model
+sees a failed tool call rather than a harness crash. The session scratch
+ceiling is host-monitored during execution (25 ms polling) and checked
+before/after each call; exceeding it kills the process group, trims regular
+files largest-first without following symlinks, logs a warning, and reports
+`scratch directory limit exceeded` in the status line.
 
 Output capture lands at `<session>/output/<seq>.log` through hardened host
 state writes: the output root is validated as a real owner-owned directory
@@ -1978,7 +2051,8 @@ explicit workspace/sandbox/profile changes; skill and MCP catalog changes never
 rewrite the stable system prompt or the initial context message. Each runtime
 tracks both catalogs delivered in its initial context and the latest observed
 values via `set_skill_catalog` and `set_mcp_catalog` (both called by the TUI at
-each new turn/compaction boundary and after rescans or host refreshes). Empty
+each new turn/compaction boundary and after explicit skill refreshes or host
+MCP refreshes). Empty
 or whitespace-only MCP catalogs normalize to the explicit none-enabled render,
 matching `initial_context`. At the next turn boundary, before the new user
 prompt, the runtime appends an independent compact `Role::System` harness note
@@ -2116,7 +2190,10 @@ with visible truncation/omission markers; every trigger uses this budget.
 The summary replaces only the summarizable prefix with one marked `[harness]`
 system message whose wrapper explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions, escapes
-`[harness]` markers/prefix/suffix/message delimiters inside the body, carries
+the reserved marker set (`[harness]`, summary prefix/suffix, message
+delimiters) inside the body through the shared line-preserving
+`src/untrusted.rs` primitive (canonical table and escaped forms in
+`docs/trust-framing.md`), carries
 every bookmarked active skill/capability contract message from the summarized
 prefix verbatim and structurally, and keeps the recent verbatim tail derived
 from the configured window (15% clamped to 8K–32K tokens, bounded to leave a
@@ -2180,7 +2257,8 @@ stop notice remains the backstop. `src/compaction.rs` owns the pure planner
 (`plan_compaction`, taking harness-owned active-contract indices and the
 calibration), budgeted summary-input serializer (`summary_input`),
 untrusted-context summary formatter helpers (`format_summary_message`,
-`format_compacted_history`, marker escaping, `SUMMARY_UNTRUSTED_NOTICE`),
+`format_compacted_history`, `SUMMARY_UNTRUSTED_NOTICE`, marker escaping
+delegated to `src/untrusted.rs`),
 summary validation (`validate_summary`, including refusal detection independent
 of Markdown headings), and replacement-size validation
 (`validate_replacement_size`). Cuts never split a tool call from its result,
@@ -2643,7 +2721,7 @@ pub struct TuiDeps {
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
     pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
-    pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
+    pub skills: Arc<RwLock<SkillLoader>>,  // frozen at startup; explicit refresh rescans; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub mcp_catalog: String,               // rendered MCP catalog snapshot; blank = explicit none-enabled note
     pub mcp_manager: Option<Arc<McpManager>>, // shared manager; settings save re-resolves it
@@ -2861,7 +2939,7 @@ impl InputOwner {
     pub fn open_settings(&mut self, config: &Config);
     pub fn open_palette(&mut self);
     pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize);
-    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader);
+    pub fn open_skill_picker(&mut self, loader: &SkillLoader);
     pub fn open_zoom(&mut self, attachment: Attachment);
     pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command>;
     pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command>;
@@ -3718,7 +3796,7 @@ cannot cover it.
   system prompt/sandbox taken at spawn time, so later main-agent settings
   changes do not leak into running or follow-up subagent turns. `SubagentManagerParams.skills` shares the TUI's live `SkillLoader`:
   each spawn reads the current catalog for its initial context, while existing
-  subagent runtimes in TUI tabs receive the rescan catalog through
+  subagent runtimes in TUI tabs receive the explicitly refreshed catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
   boundary. Likewise, live main and subagent runtimes receive MCP catalog
   refreshes through `set_mcp_catalog`; each spawn also reads the shared MCP
@@ -4026,7 +4104,7 @@ cannot cover it.
   catalog updated:` note appended at turn boundaries without rewriting the
   system prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
   parallel `[harness] MCP catalog updated:` note with the same
-  normalization/empty-state rules. A catalog rescan updates
+  normalization/empty-state rules. An explicit skill refresh updates
   every live runtime's (main and subagent) pending skills catalog via
   `set_skill_catalog`; host MCP refreshes update every live runtime via
   `set_mcp_catalog`. Neither rewrites or pushes the system prompt; new turns
@@ -4035,7 +4113,15 @@ cannot cover it.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
-  the log file) and skip; rescan when `/` opens.
+  the log file) and skip. The catalog is scanned once at session start and
+  frozen for the life of the session, so opening `/` never rescans and a skill
+  file written mid-session cannot enter the catalog or become activatable until
+  the user explicitly refreshes. Refresh is discoverable as `/refresh-skills`
+  (main-tab slash command), the `refresh-skills` built-in row in the `/`
+  picker, and `Refresh skills` in the Ctrl+K palette; it rescans both roots,
+  broadcasts the updated catalog to live runtimes, and leaves active-contract
+  bookkeeping (session activation identities and working-context bookmarks)
+  untouched.
 - Builtin skills (`SkillSource::Builtin`) are `mcp`, `subagents`, and `web-fetch`
   — the capability contracts the model cannot discover on its own. They are
   embedded with `include_str!` from `templates/builtin-skills/<name>/SKILL.md`
@@ -4302,16 +4388,23 @@ busy glow.
   refusal containment, timeout and client-kill cancellation, SSE
   `tools/list_changed` delivery, server-request decline, and HTTP config
   validation naming the offending server.
-- bash execution/output capture (inline boundary, pointer, 64 MiB cap), and
-  git-hook detection for planted hooks and external `core.hooksPath`
-  repointing, including real bwrap smoke where user namespaces are available
-  and non-warning checks for ordinary writes and host hook edits.
+- bash execution/output capture (inline boundary, pointer, 64 MiB cap), git-hook
+  detection for planted hooks and external `core.hooksPath` repointing
+  (including real bwrap smoke where user namespaces are available and
+  non-warning checks for ordinary writes and host hook edits), plus resource
+  limits: child-setup rejects an unappliable `setrlimit` and reports it as a
+  model-visible command error, process/file-size ceilings apply in the child,
+  scratch ceiling is monitored, stopped, trimmed to the cap and reported, and
+  real-bwrap smoke coverage for file-size and scratch limits.
 - sandbox argv and real bwrap runs where available, including session-layout
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
   `/tmp` while ordinary writable order stays workspace/extras then `/tmp`),
-  and SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
-  unusable `HOME`.
+  SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
+  descendants (checked in both directions) or unusable `HOME`, with the trust
+  rail's live warning agreeing with the sandbox's hiding posture, and refusal
+  of symlinked or non-regular entries in the `~/.ssh` shadow (both shadow
+  contents and a real-sandbox read probe).
 - hardened host state writes (`tests/state_writes.rs` plus working-context,
   session, bash, attachment, and MCP tests): owner-only `0600` creation, no
   temp artifacts, symlink and non-regular target refusal without touching
@@ -4350,7 +4443,9 @@ busy glow.
   reporting without persisting.
 - provider adapters against fixture SSE events.
 - prompt renderer snapshots and hostile dynamic-value tests.
-- skill loader (collision, malformed, rescan, trust labels, activation kind).
+- skill loader (collision, malformed, explicit refresh, frozen picker catalog,
+  mid-session skill exclusion, active-contract survival, trust labels,
+  activation kind).
 - TUI frames via `ratatui::backend::TestBackend` + insta.
 - Tab closing through every surface: `Ctrl+W`, the palette, mission-control
   `x`/`Delete`, card close affordances, and close-all-finished; running-tab

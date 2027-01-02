@@ -313,6 +313,29 @@ fn rail_snapshot_git_hook_change_warning() {
 }
 
 #[test]
+fn descendant_writable_path_warning_names_the_path_on_the_rail() {
+    let mut info = populated();
+    let path = PathBuf::from("/home/user/.ssh/keys");
+    info.ssh_key_warning = Some(crate::sandbox::SshKeyHidingWarning::WritablePath(
+        path.clone(),
+    ));
+    let text = draw(&info, 80, 70);
+    let flat = text
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(flat.contains("SSH key hiding bypassed"), "{text}");
+    assert!(flat.contains(&path.display().to_string()), "{text}");
+    assert!(flat.contains("~/.ssh"), "{text}");
+    assert!(flat.contains("private keys are exposed"), "{text}");
+    assert!(plan(Rect::new(0, 0, 80, 70), &info)
+        .cards
+        .iter()
+        .any(|card| card.key == KEY_SSH_WARNING));
+}
+
+#[test]
 fn unusable_home_warning_mentions_home_and_keeps_the_rail_layout() {
     let mut info = populated();
     info.ssh_key_warning = Some(crate::sandbox::SshKeyHidingWarning::UnusableHome);

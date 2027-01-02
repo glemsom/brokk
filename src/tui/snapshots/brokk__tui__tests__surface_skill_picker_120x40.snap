@@ -31,9 +31,9 @@ expression: text
 │                                                                                      │  │╰──────────────────────────╯│
 │                                                                                      │  │                            │
 │                                                                                      │  │╭ INSTRUCTIONS ────────────╮│
-│                                                                                      │  ││— no AGENTS.md loaded     ││
-╭ / skills 2 matches ──────────────────────────────────────────────────────────────────╮  │╰──────────────────────────╯│
-│▸ compact             trim and compact the working context now  built-in              │  │                            │
+╭ / skills 3 matches ──────────────────────────────────────────────────────────────────╮  ││— no AGENTS.md loaded     ││
+│▸ compact             trim and compact the working context now  built-in              │  │╰──────────────────────────╯│
+│  refresh-skills      rescan skill files and update the catalog  built-in             │  │                            │
 │  deploy              Deploy the app to staging                                       │  │                            │
 ╰ ↑↓ move · Tab/Enter select · Esc close ──────────────────────────────────────────────╯  ╰────────────────────────────╯
                                                                                                                         

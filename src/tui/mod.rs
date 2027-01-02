@@ -134,7 +134,8 @@ pub struct TuiDeps {
     /// Optional bridge for `brokk ctl compact` requests from the main session
     /// and subagents, routed by session id to the owning tab. `None` in tests.
     pub compact_requests: Option<mpsc::UnboundedReceiver<crate::ctl::CompactRequest>>,
-    /// Shared skill loader; the composer picker rescans it on open.
+    /// Shared skill loader, scanned once at startup and rescanned only by an
+    /// explicit refresh action.
     pub skills: Arc<RwLock<SkillLoader>>,
     /// The session's `AGENTS.md` files, loaded once at startup.
     pub instructions: crate::instructions::InstructionSet,
@@ -2593,6 +2594,19 @@ pub const COMPACT_PICKER_NAME: &str = "compact";
 /// Whether composer text is exactly the reserved `/compact` command.
 pub(crate) fn is_compact_command(text: &str) -> bool {
     text.trim() == COMPACT_COMMAND
+}
+
+/// Reserved main-tab slash command that rescans skill files and updates the
+/// catalog.
+pub const REFRESH_SKILLS_COMMAND: &str = "/refresh-skills";
+
+/// [`REFRESH_SKILLS_COMMAND`] without its leading slash, so it can name the
+/// picker's built-in row.
+pub const REFRESH_SKILLS_PICKER_NAME: &str = "refresh-skills";
+
+/// Whether composer text is exactly the reserved `/refresh-skills` command.
+pub(crate) fn is_refresh_skills_command(text: &str) -> bool {
+    text.trim() == REFRESH_SKILLS_COMMAND
 }
 
 /// Parses `/<name> trailing text` into the name and trailing arguments.

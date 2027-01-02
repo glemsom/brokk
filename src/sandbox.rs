@@ -11,8 +11,15 @@
 //! exposed on a non-writable parent.
 //!
 //! Private SSH key material is hidden from the sandbox by a tmpfs over
-//! `$HOME/.ssh` with the non-secret files re-bound over it, because a
+//! `$HOME/.ssh` with the non-secret regular files re-bound over it, because a
 //! readable key is exfiltratable while an agent is only a signing oracle.
+//! Symlinked and other non-regular `~/.ssh` entries are skipped, never copied
+//! through.
+//!
+//! Resource limits (`ResourceLimits`) are part of the confinement contract:
+//! process count, per-file size, core dumps, and the session scratch ceiling
+//! are applied by `bash.rs` alongside process-group setup, with the scratch
+//! ceiling enforced host-side across the shared `/tmp` backing directory.
 //!
 //! Writable binds normally shadow a host path with itself; `/tmp` is the one
 //! whose source is elsewhere, the parent session's scratch dir, so short
@@ -40,6 +47,69 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Hard cap for a model-supplied per-call timeout, in seconds (24 hours).
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/// Maximum number of processes (more precisely, tasks) a sandboxed command's
+/// user may have. Set via `RLIMIT_NPROC` in the child before exec.
+pub const DEFAULT_MAX_PROCESSES: u64 = 4_096;
+
+/// Maximum size of any single file a sandboxed command may write, in bytes.
+/// Set via `RLIMIT_FSIZE` in the child before exec.
+pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum total size of the session scratch directory (the host backing for
+/// the sandbox's shared `/tmp`), in bytes. Enforced by the host while commands
+/// run because the fillable resource is the directory, not one process.
+pub const DEFAULT_SCRATCH_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// One `setrlimit` call applied to a sandboxed child before exec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimit {
+    pub resource: libc::__rlimit_resource_t,
+    pub soft: u64,
+    pub hard: u64,
+}
+
+/// Per-command and session-scratch ceilings applied to sandboxed commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimits {
+    pub max_processes: u64,
+    pub max_file_size_bytes: u64,
+    pub scratch_bytes: u64,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: DEFAULT_MAX_PROCESSES,
+            max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
+            scratch_bytes: DEFAULT_SCRATCH_LIMIT_BYTES,
+        }
+    }
+}
+
+impl ResourceLimits {
+    /// The child `setrlimit` calls, with hard equal to soft so the child cannot
+    /// raise a limit back up after exec.
+    pub fn child_limits(&self) -> Vec<ResourceLimit> {
+        vec![
+            ResourceLimit {
+                resource: libc::RLIMIT_NPROC,
+                soft: self.max_processes,
+                hard: self.max_processes,
+            },
+            ResourceLimit {
+                resource: libc::RLIMIT_FSIZE,
+                soft: self.max_file_size_bytes,
+                hard: self.max_file_size_bytes,
+            },
+            ResourceLimit {
+                resource: libc::RLIMIT_CORE,
+                soft: 0,
+                hard: 0,
+            },
+        ]
+    }
+}
 
 /// Fixed in-sandbox directory holding Brokk's own executable.
 ///
@@ -184,8 +254,9 @@ impl std::fmt::Display for Posture {
 /// Why requested SSH key hiding could not be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshKeyHidingWarning {
-    /// A configured writable path covers `~/.ssh`, so a tmpfs there would be
-    /// shadowed by the writable bind and hand the private keys back.
+    /// A configured writable path covers `~/.ssh` or lies inside it, so the
+    /// writable bind would shadow the tmpfs or land over it and hand the
+    /// private keys back.
     WritablePath(PathBuf),
     /// The host `HOME` is missing, relative, or otherwise unusable, so no
     /// `~/.ssh` directory could be named for a tmpfs.
@@ -197,7 +268,7 @@ impl std::fmt::Display for SshKeyHidingWarning {
         match self {
             Self::WritablePath(path) => write!(
                 f,
-                "SSH key hiding bypassed: writable path {} covers ~/.ssh; private keys are exposed to the sandbox",
+                "SSH key hiding bypassed: writable path {} covers or lies inside ~/.ssh; private keys are exposed to the sandbox",
                 path.display()
             ),
             Self::UnusableHome => f.write_str(
@@ -360,6 +431,10 @@ pub struct Sandbox {
     git_hook_warning: Arc<Mutex<Option<GitHookWarning>>>,
     /// Host files re-bound read-only over the tmpfs, in emitted order.
     ssh_shadow_files: Vec<PathBuf>,
+    /// Resource ceilings applied to sandboxed commands and shared scratch.
+    resource_limits: ResourceLimits,
+    /// Concrete `setrlimit` calls for the child setup hook.
+    child_limits: Vec<ResourceLimit>,
     /// Running D-Bus proxy shared by clones for the sandbox's lifetime.
     keyring_proxy: Option<Arc<DbusProxyHandle>>,
 }
@@ -420,6 +495,32 @@ impl Sandbox {
             host,
             Path::new(HOST_ETC_SSH_DIR),
             host_ssh_dir.as_deref(),
+        )
+    }
+
+    /// Builds a sandbox with an injected host environment and SSH sources for
+    /// tests outside this module that need a controlled `HOME`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_test_host(
+        config: &Config,
+        workspace: &Path,
+        layout: &SessionLayout,
+        posture: Posture,
+        brokk_exe: &Path,
+        host: &HashMap<OsString, OsString>,
+        host_etc_ssh: &Path,
+        host_ssh_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::build_with_etc_ssh(
+            config,
+            workspace,
+            layout,
+            posture,
+            brokk_exe,
+            host,
+            host_etc_ssh,
+            host_ssh_dir,
         )
     }
 
@@ -571,6 +672,8 @@ impl Sandbox {
             }
             _ => None,
         };
+        let resource_limits = ResourceLimits::default();
+        let child_limits = resource_limits.child_limits();
         Ok(Self {
             posture,
             layout: layout.clone(),
@@ -591,6 +694,8 @@ impl Sandbox {
             ssh_key_warning,
             git_hook_warning: Arc::new(Mutex::new(None)),
             ssh_shadow_files,
+            resource_limits,
+            child_limits,
         })
     }
 
@@ -635,6 +740,31 @@ impl Sandbox {
 
     pub fn posture(&self) -> Posture {
         self.posture
+    }
+
+    /// Resource ceilings applied to commands launched through this sandbox.
+    pub fn resource_limits(&self) -> &ResourceLimits {
+        &self.resource_limits
+    }
+
+    /// The concrete child `setrlimit` calls applied before exec.
+    pub fn child_limits(&self) -> &[ResourceLimit] {
+        &self.child_limits
+    }
+
+    /// Returns a copy of this sandbox with different resource ceilings.
+    pub fn with_resource_limits(&self, limits: ResourceLimits) -> Self {
+        let mut sandbox = self.clone();
+        sandbox.child_limits = limits.child_limits();
+        sandbox.resource_limits = limits;
+        sandbox
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_raw_child_limits(&self, limits: Vec<ResourceLimit>) -> Self {
+        let mut sandbox = self.clone();
+        sandbox.child_limits = limits;
+        sandbox
     }
 
     pub fn writable(&self) -> &WritablePaths {
@@ -1318,9 +1448,10 @@ enum SshHidingDecision {
 ///
 /// Hiding applies to the bubblewrap posture only, needs an absolute host `HOME`
 /// (a relative one names no directory a tmpfs can cover), and yields to a
-/// configured writable path over `~/.ssh`: binding that directory writable
-/// would hand the keys back. Only an explicit hiding request that cannot apply
-/// is a bypass; the unsafe posture and `hide_ssh_keys = false` are not.
+/// configured writable path that overlaps `~/.ssh` in either direction: a
+/// covering bind shadows the tmpfs, and a bind inside it lands over the tmpfs
+/// and re-exposes the material. Only an explicit hiding request that cannot
+/// apply is a bypass; the unsafe posture and `hide_ssh_keys = false` are not.
 fn ssh_hiding_decision(
     posture: Posture,
     config: &Config,
@@ -1337,7 +1468,7 @@ fn ssh_hiding_decision(
     if let Some(path) = writable
         .all()
         .into_iter()
-        .find(|path| target.starts_with(path))
+        .find(|path| target.starts_with(path) || path.starts_with(&target))
     {
         return SshHidingDecision::Bypassed(SshKeyHidingWarning::WritablePath(path.to_path_buf()));
     }
@@ -1366,11 +1497,12 @@ fn file_name(path: &Path) -> OsString {
 /// Creates (or refreshes) the user-owned shadow copy of the non-secret files
 /// under the user's `~/.ssh` and returns its path.
 ///
-/// Only the public half of SSH is copied: `config`, `known_hosts`, and
-/// `*.pub`. Private keys stay on the host because anything a sandboxed command
-/// can read it can send out; the forwarded agent is the signing oracle. A
-/// missing `~/.ssh` yields an empty copy, since the tmpfs covers the target
-/// either way.
+/// Only genuine regular files are copied: `config`, `known_hosts`, and
+/// `*.pub`, never through symlinks; symlinked and other non-regular entries
+/// are skipped. Private keys stay on the host because anything a sandboxed
+/// command can read it can send out; the forwarded agent is the signing
+/// oracle. A missing `~/.ssh` yields an empty copy, since the tmpfs covers the
+/// target either way.
 fn create_shadow_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
     let dest = session_tmp.join(SHADOW_SSH_DIR);
     // A stale copy is fully replaced: the tmpfs hides whatever the copy does
@@ -1412,9 +1544,7 @@ fn create_shadow_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
         if !is_non_secret_ssh_file(&entry.file_name(), &path) {
             continue;
         }
-        // Metadata follows symlinks and the copy is a regular file either way:
-        // ssh rejects config files it did not stat as its own.
-        std::fs::copy(&path, dest.join(file_name(&path))).map_err(|source| {
+        copy_regular_file_no_follow(&path, &dest.join(file_name(&path))).map_err(|source| {
             Error::other(format!(
                 "cannot copy {} into the SSH key-hiding shadow: {source}",
                 path.display()
@@ -1424,17 +1554,45 @@ fn create_shadow_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Copies `src` to `dst` only if `src` is a regular file, opening it with
+/// `O_NOFOLLOW` so a symlink swapped in after the metadata check is not
+/// dereferenced. The opened descriptor is re-checked as a regular file so a
+/// FIFO or device cannot block or leak.
+fn copy_regular_file_no_follow(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    if !source.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut destination = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    std::io::copy(&mut source, &mut destination)?;
+    Ok(())
+}
+
 /// Whether an `~/.ssh` entry is safe and useful to re-bind inside the
 /// sandbox: a regular file named `config`, `known_hosts`, or ending in `.pub`.
-/// Symlinked directories are excluded by the regular-file check.
+/// Symlinks, directories, and other non-regular entries are skipped; the
+/// check uses `lstat` and never follows a symlink.
 fn is_non_secret_ssh_file(name: &OsStr, path: &Path) -> bool {
     let name = name.to_string_lossy();
     let known = name == "config" || name == "known_hosts";
     if !(known || name.ends_with(".pub")) {
         return false;
     }
-    std::fs::metadata(path)
-        .map(|metadata| metadata.is_file())
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
         .unwrap_or(false)
 }
 
@@ -1446,7 +1604,11 @@ fn shadow_files_in(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_file())
+        .filter(|path| {
+            std::fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_file())
+                .unwrap_or(false)
+        })
         .collect();
     files.sort();
     files
