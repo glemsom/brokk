@@ -119,6 +119,7 @@ mod tests {
             timed_out: false,
             interrupted: false,
             elapsed: std::time::Duration::ZERO,
+            git_hook_warning: None,
         }
     }
 

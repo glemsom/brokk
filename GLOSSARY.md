@@ -77,6 +77,17 @@ hiding is requested but cannot apply (a writable path covers `~/.ssh` or lies
 inside it, or host `HOME` is unusable), a bypass warning is logged and shown in
 the trust rail's `SSH KEY WARNING` card.
 
+## Git hook warning
+
+A warning raised when a sandboxed command changes a workspace repository's git
+hook machinery: adding, removing, or modifying hook entries in the default or
+configured hooks directory, or changing local `core.hooksPath` (including to a
+directory outside the repository). Detection snapshots the hook machinery
+before and after each `bash` call, ignores `.sample` files, and never blocks
+writes. The warning is surfaced in-session and in the trust rail's
+`GIT HOOK WARNING` card so model-planted hook code cannot execute on a later
+host-side git operation without the user being told.
+
 ## Session layout
 
 The session-state containment contract owned by `SessionLayout`: the
@@ -123,8 +134,10 @@ Harness-owned indices in the working context marking skill/capability contract
 messages injected by slash activation. The bookkeeping is persisted in
 `context.contracts.json` with verified message content so programmatic resume
 and last-good recovery preserve active contracts; compaction and trim preserve
-these marked messages structurally and verbatim. Text that merely resembles a
-`<brokk-skill>` wrapper is never treated as a contract.
+these marked messages structurally and verbatim, and an explicit skill-catalog
+refresh leaves both the bookmarks and the session's active activation identities
+intact. Text that merely resembles a `<brokk-skill>` wrapper is never treated as
+a contract.
 
 ## Working context
 

@@ -547,6 +547,56 @@ async fn subagent_skill_call_records_in_the_subagent_transcript_not_the_main_one
     manager.cancel_all();
 }
 
+#[tokio::test]
+async fn subagent_socket_callers_share_the_session_control_plane_observer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let handler_workspace = workspace.clone();
+    let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
+        Arc::new(HostCtl::new(
+            handler_workspace.clone(),
+            session.dir().to_path_buf(),
+            session.tmp_dir(),
+        ))
+    });
+    let provider_factory: ProviderFactory =
+        Arc::new(|_config, _session| Ok(Arc::new(HangingProvider)));
+    let observer = crate::ctl::ControlPlaneObserver::new();
+    let manager = SubagentManager::new(SubagentManagerParams {
+        provider_factory,
+        config: Arc::new(RwLock::new(Config::default())),
+        workspace: workspace.clone(),
+        parent_session_dir: tmp.path().join("parent-session"),
+        posture: Posture::Unsafe,
+        instructions: InstructionSet::default(),
+        skills: empty_skill_loader(&workspace),
+        mcp_manager: None,
+        mcp_catalog: String::new(),
+        handler_factory,
+        event_tx: None,
+        session_root: Some(tmp.path().join("sessions")),
+    })
+    .with_control_plane(observer.clone());
+
+    let spawned = manager.spawn("observe me".to_string(), None).unwrap();
+    let socket = spawned.session_dir.join("brokk.sock");
+    // Unknown skill still yields a method error; the accepted caller is
+    // recorded before dispatch either way.
+    let response = client::call(&socket, &Request::new("skill", json!({ "name": "nope" })))
+        .await
+        .unwrap();
+    assert!(!response.ok, "{response:?}");
+
+    let posture = observer.snapshot();
+    assert_eq!(posture.host_calls, 1, "{posture:?}");
+    let last = posture.last.expect("subagent caller recorded");
+    assert_eq!(last.origin, crate::ctl::PeerOrigin::Host);
+    assert_eq!(last.method, Some(crate::ctl::Method::Skill));
+
+    manager.cancel_all();
+}
+
 #[test]
 fn requested_name_is_normalized_and_blank_falls_back_to_prompt() {
     assert_eq!(
@@ -1467,7 +1517,7 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
     let first = manager.spawn("first job".to_string(), None).unwrap();
     manager.wait(&first.id).await.unwrap();
 
-    // Rescan after adding a skill; the next spawn must use the updated
+    // Refresh after adding a skill; the next spawn must use the updated
     // shared catalog rather than the startup snapshot.
     let review = tmp.path().join("workspace/.agents/skills/review");
     std::fs::create_dir_all(&review).unwrap();
@@ -1479,7 +1529,7 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
     skills
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .scan();
+        .refresh();
     let second = manager.spawn("second job".to_string(), None).unwrap();
     manager.wait(&second.id).await.unwrap();
 

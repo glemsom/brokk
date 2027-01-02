@@ -134,7 +134,8 @@ pub struct TuiDeps {
     /// Optional bridge for `brokk ctl compact` requests from the main session
     /// and subagents, routed by session id to the owning tab. `None` in tests.
     pub compact_requests: Option<mpsc::UnboundedReceiver<crate::ctl::CompactRequest>>,
-    /// Shared skill loader; the composer picker rescans it on open.
+    /// Shared skill loader, scanned once at startup and rescanned only by an
+    /// explicit refresh action.
     pub skills: Arc<RwLock<SkillLoader>>,
     /// The session's `AGENTS.md` files, loaded once at startup.
     pub instructions: crate::instructions::InstructionSet,
@@ -156,6 +157,8 @@ pub struct TuiDeps {
     /// transcript of that session is replayed onto the main tab before the
     /// first draw.
     pub resume: bool,
+    /// Shared recorder of accepted control-plane callers for the trust rail.
+    pub control_plane: crate::ctl::ControlPlaneObserver,
 }
 
 /// Stable identity for one agent tab.
@@ -824,6 +827,7 @@ impl App {
             ssh_forwarding: self.deps.sandbox.forwards_ssh_agent(),
             keyring_forwarding: self.deps.sandbox.forwards_keyring(),
             ssh_key_warning: self.deps.sandbox.ssh_key_hiding_warning().cloned(),
+            git_hook_warning: self.deps.sandbox.git_hook_warning(),
             git_branch: trust_panel::read_git_branch(&self.deps.workspace),
             instructions: self.deps.instructions.rail_lines(),
             mcp_servers: self
@@ -841,6 +845,7 @@ impl App {
                 .map(PathBuf::from)
                 .collect(),
             telemetry: snapshot.telemetry().clone(),
+            control_plane: self.deps.control_plane.snapshot(),
         }
     }
 
@@ -2005,6 +2010,9 @@ impl App {
             self.tabs.clear_auto_close_deferrals();
         }
         if let Some(sandbox) = new_sandbox {
+            if let Some(warning) = self.deps.sandbox.git_hook_warning() {
+                sandbox.record_git_hook_warning(warning);
+            }
             self.deps.sandbox = Arc::new(sandbox);
         }
         // Rebuild only from workspace/sandbox: the stable system
@@ -2589,6 +2597,19 @@ pub const COMPACT_PICKER_NAME: &str = "compact";
 /// Whether composer text is exactly the reserved `/compact` command.
 pub(crate) fn is_compact_command(text: &str) -> bool {
     text.trim() == COMPACT_COMMAND
+}
+
+/// Reserved main-tab slash command that rescans skill files and updates the
+/// catalog.
+pub const REFRESH_SKILLS_COMMAND: &str = "/refresh-skills";
+
+/// [`REFRESH_SKILLS_COMMAND`] without its leading slash, so it can name the
+/// picker's built-in row.
+pub const REFRESH_SKILLS_PICKER_NAME: &str = "refresh-skills";
+
+/// Whether composer text is exactly the reserved `/refresh-skills` command.
+pub(crate) fn is_refresh_skills_command(text: &str) -> bool {
+    text.trim() == REFRESH_SKILLS_COMMAND
 }
 
 /// Parses `/<name> trailing text` into the name and trailing arguments.

@@ -1,7 +1,7 @@
 //! Composer `/` skill picker.
 //!
-//! Opening the picker rescans the shared [`SkillLoader`] so newly created
-//! skills appear without a restart. Typing filters the catalog through
+//! The picker lists the session's frozen [`SkillLoader`] catalog; only an
+//! explicit refresh command rescans skill files. Typing filters the catalog through
 //! `nucleo-matcher` (the same fuzzy engine as `@` autocomplete); the selected
 //! skill is completed into the composer as `/<name> ` so trailing text can be
 //! added before Enter.
@@ -36,11 +36,18 @@ pub struct BuiltinRow {
 }
 
 /// Reserved built-in commands, in display order.
-pub const BUILTIN_ROWS: &[BuiltinRow] = &[BuiltinRow {
-    name: COMPACT_PICKER_NAME,
-    description: "trim and compact the working context now",
-    action: Command::Compact,
-}];
+pub const BUILTIN_ROWS: &[BuiltinRow] = &[
+    BuiltinRow {
+        name: COMPACT_PICKER_NAME,
+        description: "trim and compact the working context now",
+        action: Command::Compact,
+    },
+    BuiltinRow {
+        name: crate::tui::REFRESH_SKILLS_PICKER_NAME,
+        description: "rescan skill files and update the catalog",
+        action: Command::RefreshSkills,
+    },
+];
 
 /// What the picker did with a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,9 +97,8 @@ impl SkillPicker {
         }
     }
 
-    /// Rescans `loader` and opens the picker over the fresh catalog.
-    pub fn open(&mut self, loader: &mut SkillLoader) {
-        loader.scan();
+    /// Opens the picker over the loader's current frozen catalog.
+    pub fn open(&mut self, loader: &SkillLoader) {
         self.all = loader
             .skills()
             .iter()
@@ -308,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_rescans_and_lists_every_skill() {
+    fn opening_lists_the_frozen_catalog_without_rescanning() {
         let tmp = tempfile::tempdir().unwrap();
         let user = tmp.path().join("user");
         let workspace = tmp.path().join("workspace");
@@ -323,9 +329,16 @@ mod tests {
             "---\nname: deploy\ndescription: Deploy staging\n---\nbody\n",
         )
         .unwrap();
-        picker.open(&mut loader);
+        picker.open(&loader);
 
         assert!(picker.open);
+        assert!(
+            picker.matches.is_empty(),
+            "opening the picker must not scan skills created after startup"
+        );
+
+        loader.refresh();
+        picker.open(&loader);
         assert_eq!(picker.matches.len(), 1);
         assert_eq!(picker.matches[0].name, "deploy");
     }
@@ -347,7 +360,7 @@ mod tests {
         let mut loader = SkillLoader::with_roots(&user, &workspace);
         without_builtins(&mut loader);
         let mut picker = picker_without_builtins();
-        picker.open(&mut loader);
+        picker.open(&loader);
 
         assert_eq!(picker.matches.len(), 1);
         assert!(picker.is_shadowed("deploy"));
@@ -357,10 +370,9 @@ mod tests {
     #[test]
     fn builtin_capability_contracts_are_not_listed() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut loader =
-            SkillLoader::with_roots(tmp.path().join("user"), tmp.path().join("workspace"));
+        let loader = SkillLoader::with_roots(tmp.path().join("user"), tmp.path().join("workspace"));
         let mut picker = SkillPicker::new();
-        picker.open(&mut loader);
+        picker.open(&loader);
 
         assert!(
             picker.matches.is_empty(),
@@ -386,7 +398,7 @@ mod tests {
         let mut loader = SkillLoader::with_roots(&user, tmp.path().join("workspace"));
         without_builtins(&mut loader);
         let mut picker = picker_without_builtins();
-        picker.open(&mut loader);
+        picker.open(&loader);
 
         let names: Vec<&str> = picker
             .matches
@@ -398,9 +410,9 @@ mod tests {
 
     #[test]
     fn typing_filters_fuzzily_and_arrows_move_the_selection() {
-        let mut loader = loader_with(&[("deploy", "Deploy staging"), ("review", "Review a diff")]);
+        let loader = loader_with(&[("deploy", "Deploy staging"), ("review", "Review a diff")]);
         let mut picker = picker_without_builtins();
-        picker.open(&mut loader);
+        picker.open(&loader);
 
         for ch in "dpl".chars() {
             picker.handle_key(key(KeyCode::Char(ch)));
@@ -420,9 +432,9 @@ mod tests {
 
     #[test]
     fn enter_and_tab_select_the_highlighted_skill() {
-        let mut loader = loader_with(&[("deploy", "Deploy staging")]);
+        let loader = loader_with(&[("deploy", "Deploy staging")]);
         let mut picker = picker_without_builtins();
-        picker.open(&mut loader);
+        picker.open(&loader);
 
         assert_eq!(
             picker.handle_key(key(KeyCode::Enter)),
@@ -436,9 +448,9 @@ mod tests {
 
     #[test]
     fn typed_builtin_row_survives_and_activates() {
-        let mut loader = loader_with(&[("deploy", "Deploy staging")]);
+        let loader = loader_with(&[("deploy", "Deploy staging")]);
         let mut picker = SkillPicker::new();
-        picker.open(&mut loader);
+        picker.open(&loader);
         for ch in "compact".chars() {
             picker.handle_key(key(KeyCode::Char(ch)));
         }
@@ -454,10 +466,10 @@ mod tests {
     /// otherwise `Enter` would compact while the list claims to match nothing.
     #[test]
     fn builtin_rows_are_matched_by_name_not_description() {
-        let mut loader = loader_with(&[("deploy", "Deploy staging")]);
+        let loader = loader_with(&[("deploy", "Deploy staging")]);
         let mut picker = SkillPicker::new();
-        picker.open(&mut loader);
-        assert_eq!(picker.builtins.len(), 1);
+        picker.open(&loader);
+        assert_eq!(picker.builtins.len(), 2);
 
         for ch in "dpl".chars() {
             picker.handle_key(key(KeyCode::Char(ch)));
@@ -472,9 +484,9 @@ mod tests {
 
     #[test]
     fn enter_with_no_match_reports_the_query_and_esc_cancels() {
-        let mut loader = loader_with(&[("deploy", "Deploy staging")]);
+        let loader = loader_with(&[("deploy", "Deploy staging")]);
         let mut picker = picker_without_builtins();
-        picker.open(&mut loader);
+        picker.open(&loader);
 
         for ch in "zzz".chars() {
             picker.handle_key(key(KeyCode::Char(ch)));

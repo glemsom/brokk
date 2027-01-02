@@ -241,7 +241,10 @@ The right-hand rail inspects the active tab: sandbox posture, telemetry,
 session and VCS provenance, loaded instructions, MCP servers, and active
 skills. Cards appear in reading order and drop from the bottom when the rail is
 too short; the face image yields the same way. The `MCP SERVERS` card appears
-only when at least one server is configured.
+only when at least one server is configured, and the `CONTROL PLANE` card
+appears once a caller has connected to the session's control socket, naming
+whether the latest caller is host- or sandbox-originated, its method, and the
+recorded caller counts.
 
 Provenance tags keep the rail compact: `[U]` marks user-configured or trusted
 content (for example `~/.config/brokk/AGENTS.md`, user skills, and user MCP
@@ -250,9 +253,14 @@ content (`AGENTS.md`/`CLAUDE.md`, workspace skills, and workspace `.mcp.json`
 servers) in the warning amber accent. Workspace content is untrusted
 repository input. When SSH key hiding is requested but bypassed (a writable
 path covers `~/.ssh` or lies inside it, or host `HOME` is unusable), an
-`SSH KEY WARNING` card appears directly below the posture card. CLI listings,
-JSON output, and the model-facing context keep the full-word labels (`user`,
-`workspace, untrusted`).
+`SSH KEY WARNING` card appears directly below the posture card. If a
+sandboxed command changes the repository's git hook machinery — planting or
+modifying hook files, or repointing `core.hooksPath` (including at a directory
+outside the repository) — a `GIT HOOK WARNING` card appears in the same area,
+and the change is also recorded as an in-session notice. Detection is
+advisory: it does not block ordinary workspace writes or host hook editing.
+CLI listings, JSON output, and the model-facing context keep the full-word
+labels (`user`, `workspace, untrusted`).
 
 ### Keyboard shortcuts
 
@@ -275,7 +283,8 @@ JSON output, and the model-facing context keep the full-word labels (`user`,
 | `Alt+Left` / `Alt+Right` | Move keyboard focus across transcript controls (links, copy, expand/collapse, images) |
 | `Ctrl+V` | Request an image from the terminal clipboard (Kitty `OSC 5522`) |
 | `Ctrl+X` | Remove the most recently attached image |
-| `/` (empty composer, main tab) | Open the skill picker |
+| `/` (empty composer, main tab) | Open the skill picker (frozen catalog) |
+| `/refresh-skills` (main tab) | Rescan skill files and broadcast the updated catalog |
 | `@` | File/folder autocomplete in the composer |
 
 Mouse wheel scrolls the active transcript even while an overlay is open.
@@ -302,9 +311,15 @@ verbatim with hard newlines, including landing-page and padding rows.
   Enter runs it from either.
 - **Skills** live in `~/.agents/skills/<name>/SKILL.md` (user) and
   `<workspace>/.agents/skills/<name>/SKILL.md` (workspace). Workspace skills
-  shadow same-named user skills. Open `/` to rescan and pick one; the first
-  activation inserts the canonical skill payload as its own context message,
-  and later activations return a short already-active note unless
+  shadow same-named user skills. The catalog is scanned once at session start
+  and stays frozen: opening `/` does not rescan, so a skill file written during
+  the session does not enter the catalog or become activatable until you
+  explicitly refresh skills with `/refresh-skills`, the `/` picker's
+  `refresh-skills` built-in row, or the Ctrl+K `Refresh skills` command. Refresh
+  rescans both roots, updates live runtimes at their next turn boundary, and
+  keeps active skill contracts and their already-active bookkeeping intact. The
+  first activation inserts the canonical skill payload as its own context
+  message, and later activations return a short already-active note unless
   `brokk ctl skill --force <name>` is used. The embedded builtin capability
   contracts (`mcp`, `subagents`, `web-fetch`) are model-only: they carry
   `user-invocable: false`, stay out of the `/` picker, and `/mcp` (or a
@@ -535,6 +550,41 @@ one of those XDG directories to `sandbox.extra_writable_paths` — for example
 variable pointing at the host path. The unsafe posture does not redirect XDG
 variables; it inherits the host XDG environment unchanged.
 
+### Workspace git hooks
+
+The workspace is writable, including `.git`, so Brokk checks hook machinery
+around every sandboxed command. If a command plants or modifies a hook in the
+repository's hooks directory, or changes `core.hooksPath` (including pointing
+it at a directory outside the repository), Brokk records a warning, reports it
+in-session, and shows a `GIT HOOK WARNING` card in the trust rail. Writes are
+not blocked: legitimate host hook editing and normal repository tooling keep
+working, and the warning tells you to review hooks before running git outside
+the sandbox.
+
+### Resource limits
+
+Every sandboxed `bash` call runs with resource ceilings applied in the child
+setup path before exec:
+
+- at most 4,096 processes (`RLIMIT_NPROC`),
+- at most 256 MiB per written file (`RLIMIT_FSIZE`),
+- no core dumps (`RLIMIT_CORE`), and
+- at most 512 MiB total in the session scratch directory — the host directory
+  behind the sandbox's shared `/tmp` (enforced by the host while the command
+  runs and checked again after it exits, independent of the per-command
+  limits).
+
+The limits are documented in the `bash` tool description and shown in the
+command status line when they bite. A file-size limit kill is reported as
+`file size limit exceeded`; an over-cap scratch directory stops the command,
+removes files from scratch largest-first until it is back under the 512 MiB
+cap (without following symlinks), logs a warning, and reports
+`scratch directory limit exceeded`. A limit that cannot be applied fails
+closed: the command does not run, the failure is logged, and the model sees a
+command error rather than an unhardened or crashing harness. Because
+`RLIMIT_NPROC` is per user, a host account already above 4,096 tasks will fail
+this setup closed rather than raising the limit.
+
 ### SSH agent
 
 `bash` commands do not reach your SSH agent unless you opt in:
@@ -590,6 +640,11 @@ through environment/config instead.
 Inside a session, `BROKK_SOCK` points at the session's Unix socket. `brokk ctl`
 is a stateless client that loads no config and creates no sandbox, so it works
 inside Bubblewrap. Each connection handles one newline-delimited JSON request.
+The server accepts only peers with the same effective uid and classifies every
+accepted caller as host- or sandbox-originated from kernel evidence
+(`SO_PEERCRED` pid plus `/proc/<pid>/ns/user` compared with the server's user
+namespace), not from environment or working directory; each accepted caller is
+logged with its origin and recorded for the trust rail.
 
 Methods:
 
@@ -778,7 +833,8 @@ workspace server row.
   non-regular targets and create owner-only files.
   - `tmp/` — host-side backing directory for the sandbox's shared `/tmp`
     scratch tree (subagents share the main session's tree); this is the only
-    session subdirectory mounted writable.
+    session subdirectory mounted writable, and it is capped at 512 MiB (files
+    may be removed when a command exceeds the ceiling).
   - `transcript.jsonl` — append-only audit transcript; every event carries a
     `turn` index, so one user message and everything it triggered (tool calls,
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.

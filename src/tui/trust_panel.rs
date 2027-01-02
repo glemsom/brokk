@@ -12,6 +12,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::graphics::{RailCard, Rgba};
 use super::tab_session::TabTelemetry;
 use super::theme;
+use crate::ctl::{ControlPlanePosture, Method, PeerOrigin};
+use crate::git_hooks::GitHookWarning;
 use crate::instructions::{InstructionSet, InstructionSource};
 use crate::mcp::catalog::{one_line, truncate_chars, MAX_REASON_CHARS};
 use crate::mcp::{McpAvailability, McpProvenance, McpTrustEntry};
@@ -20,6 +22,8 @@ use crate::sandbox::SshKeyHidingWarning;
 /// Stable chrome keys for the trust-rail sections, in reading order.
 pub const KEY_POSTURE: &str = "rail:posture";
 pub const KEY_SSH_WARNING: &str = "rail:ssh_warning";
+pub const KEY_GIT_HOOK_WARNING: &str = "rail:git_hook_warning";
+pub const KEY_CONTROL: &str = "rail:control";
 pub const KEY_TELEMETRY: &str = "rail:telemetry";
 pub const KEY_PROVENANCE: &str = "rail:provenance";
 pub const KEY_INSTRUCTIONS: &str = "rail:instructions";
@@ -127,6 +131,16 @@ fn provenance_accent(healthy: bool) -> Color {
     }
 }
 
+/// Control-plane card accent: neutral for host callers, warning for
+/// sandbox-originated or unclassified peers.
+fn control_plane_accent(info: &TrustInfo) -> Option<Color> {
+    let last = info.control_plane.last.as_ref()?;
+    Some(match last.origin {
+        PeerOrigin::Host => theme::ACCENT_DIM,
+        PeerOrigin::Sandbox | PeerOrigin::Unknown => theme::WARN,
+    })
+}
+
 /// MCP card accent: amber when any server is untrusted or unavailable, a
 /// muted accent while a newly resolved server has not been probed, and green
 /// when every configured server is a trusted available user server.
@@ -164,6 +178,8 @@ pub struct TrustInfo {
     pub keyring_forwarding: bool,
     /// Why requested SSH key hiding was bypassed for the live sandbox.
     pub ssh_key_warning: Option<SshKeyHidingWarning>,
+    /// Hook-machinery change observed during a sandboxed command.
+    pub git_hook_warning: Option<GitHookWarning>,
     /// Git branch, or `—` when unavailable. Only the top bar's workspace chip
     /// shows it; the SESSION card carries session facts alone.
     pub git_branch: String,
@@ -177,6 +193,8 @@ pub struct TrustInfo {
     pub writable_paths: Vec<PathBuf>,
     /// Active-tab telemetry, provenance, and invoked skills.
     pub telemetry: TabTelemetry,
+    /// Latest accepted control-plane caller; empty hides the card.
+    pub control_plane: ControlPlanePosture,
 }
 
 impl TrustInfo {
@@ -436,6 +454,51 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
         }
     }
 
+    // Git hook-machinery change warning: same priority and sizing as the SSH
+    // warning above telemetry.
+    if info.git_hook_warning.is_some() {
+        let inner_width = remaining.width.saturating_sub(2).max(1);
+        let content_lines = git_hook_warning_lines(info, inner_width).len().max(1) as u16;
+        let desired_height = content_lines.saturating_add(2);
+        let gap_after = u16::from(!compact);
+        let available = remaining.height.saturating_sub(gap_after);
+        if available >= 3 {
+            let height = desired_height.min(available);
+            let area = take(&mut remaining, height);
+            plan.cards.push(RailCard {
+                key: KEY_GIT_HOOK_WARNING,
+                rect: area,
+                accent: accent(theme::WARN),
+            });
+            if !compact {
+                gap(&mut remaining);
+            }
+        }
+    }
+
+    // Control-plane caller posture: shown once any caller has been recorded so
+    // empty/observed fixtures do not churn the rail until there is something to
+    // report. Sized to its content and dropped only when no room remains.
+    if info.control_plane.last.is_some() {
+        let inner_width = remaining.width.saturating_sub(2).max(1);
+        let content_lines = control_plane_lines(info, inner_width).len().max(1) as u16;
+        let desired_height = content_lines.saturating_add(2);
+        let gap_after = u16::from(!compact);
+        let available = remaining.height.saturating_sub(gap_after);
+        if available >= 3 {
+            let height = desired_height.min(available);
+            let area = take(&mut remaining, height);
+            plan.cards.push(RailCard {
+                key: KEY_CONTROL,
+                rect: area,
+                accent: accent(control_plane_accent(info).unwrap_or(theme::ACCENT_DIM)),
+            });
+            if !compact {
+                gap(&mut remaining);
+            }
+        }
+    }
+
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = match size {
         RailSize::Compact => 5,
@@ -620,6 +683,12 @@ pub fn render(
     if let Some(area) = plan.card(KEY_SSH_WARNING) {
         render_ssh_warning(frame, area, info, pixel_chrome);
     }
+    if let Some(area) = plan.card(KEY_GIT_HOOK_WARNING) {
+        render_git_hook_warning(frame, area, info, pixel_chrome);
+    }
+    if let Some(area) = plan.card(KEY_CONTROL) {
+        render_control_plane(frame, area, info, pixel_chrome);
+    }
     if let Some(area) = plan.card(KEY_TELEMETRY) {
         render_metrics(frame, area, info, plan.telemetry_layout, pixel_chrome);
     }
@@ -678,11 +747,7 @@ fn render_face(frame: &mut Frame<'_>, area: Rect, face_pixels: bool) {
     frame.render_widget(placeholder, area);
 }
 
-fn ssh_warning_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
-    let Some(warning) = &info.ssh_key_warning else {
-        return Vec::new();
-    };
-    let text = warning.to_string();
+fn warning_lines(text: &str, width: u16) -> Vec<Line<'static>> {
     let words = text
         .split_whitespace()
         .enumerate()
@@ -700,6 +765,20 @@ fn ssh_warning_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         })
         .collect::<Vec<_>>();
     wrap_styled_words(&words, width, 2)
+}
+
+fn ssh_warning_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let Some(warning) = &info.ssh_key_warning else {
+        return Vec::new();
+    };
+    warning_lines(&warning.to_string(), width)
+}
+
+fn git_hook_warning_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let Some(warning) = &info.git_hook_warning else {
+        return Vec::new();
+    };
+    warning_lines(&warning.to_string(), width)
 }
 
 fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
@@ -737,6 +816,80 @@ fn render_ssh_warning(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel
     }
     let inner = section_header(frame, area, "SSH KEY WARNING", theme::WARN, pixel_chrome);
     let lines = ssh_warning_lines(info, inner.width);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
+        inner,
+    );
+}
+
+fn render_git_hook_warning(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    info: &TrustInfo,
+    pixel_chrome: bool,
+) {
+    if area.height < 3 {
+        return;
+    }
+    let inner = section_header(frame, area, "GIT HOOK WARNING", theme::WARN, pixel_chrome);
+    let lines = git_hook_warning_lines(info, inner.width);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
+        inner,
+    );
+}
+
+fn control_plane_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let Some(last) = &info.control_plane.last else {
+        return Vec::new();
+    };
+    let color = control_plane_accent(info).unwrap_or(theme::ACCENT_DIM);
+    let origin_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let method = last.method.map(Method::name).unwrap_or("—");
+    let mut parts = Vec::new();
+    if info.control_plane.sandbox_calls > 0 {
+        parts.push(format!("sandbox {}", info.control_plane.sandbox_calls));
+    }
+    if info.control_plane.unknown_calls > 0 {
+        parts.push(format!("unknown {}", info.control_plane.unknown_calls));
+    }
+    if info.control_plane.host_calls > 0 {
+        parts.push(format!("host {}", info.control_plane.host_calls));
+    }
+    let counts = if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    vec![
+        Line::from(vec![
+            Span::styled("Caller  ", theme::muted()),
+            Span::styled(last.origin.label().to_string(), origin_style),
+        ]),
+        Line::from(vec![
+            Span::styled("Method  ", theme::muted()),
+            Span::styled(
+                ellipsize(method, width.saturating_sub(8).max(1)),
+                theme::text(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Calls   ", theme::muted()),
+            Span::styled(
+                ellipsize(&counts, width.saturating_sub(8).max(1)),
+                theme::text(),
+            ),
+        ]),
+    ]
+}
+
+fn render_control_plane(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
+    if area.height < 3 {
+        return;
+    }
+    let color = control_plane_accent(info).unwrap_or(theme::ACCENT_DIM);
+    let inner = section_header(frame, area, "CONTROL PLANE", color, pixel_chrome);
+    let lines = control_plane_lines(info, inner.width);
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
         inner,

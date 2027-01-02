@@ -333,16 +333,16 @@ impl SkillLoader {
             skills: Vec::new(),
             shadowed: Vec::new(),
         };
-        loader.scan();
+        loader.refresh();
         loader
     }
 
     /// Re-scans both roots and re-layers the embedded builtins, replacing the
     /// in-memory catalog.
     ///
-    /// Called at startup and whenever the composer's `/` picker opens, so new
-    /// skills appear without a restart.
-    pub fn scan(&mut self) {
+    /// The catalog is built once at startup and frozen for the session; this
+    /// runs again only when the user explicitly refreshes skills.
+    pub fn refresh(&mut self) {
         self.skills.clear();
         self.shadowed.clear();
         // Builtins are always resolvable: `enabled` gates scanned third-party
@@ -405,6 +405,11 @@ impl SkillLoader {
         self.skills = resolved;
     }
 
+    /// Rescans both roots, replacing the in-memory catalog.
+    pub fn scan(&mut self) {
+        self.refresh();
+    }
+
     /// All resolved skills, sorted by name.
     pub fn skills(&self) -> &[Skill] {
         &self.skills
@@ -430,7 +435,7 @@ impl SkillLoader {
     /// always-present builtin capability contracts.
     pub fn set_builtins(&mut self, builtins: Vec<Skill>) {
         self.builtins = builtins;
-        self.scan();
+        self.refresh();
     }
 
     /// Enables or disables loading. Disabling clears the catalog immediately;
@@ -440,7 +445,7 @@ impl SkillLoader {
             return;
         }
         self.enabled = enabled;
-        self.scan();
+        self.refresh();
     }
 
     /// The catalog rendered into the initial context.
@@ -2030,7 +2035,7 @@ mod tests {
     }
 
     #[test]
-    fn rescan_picks_up_a_newly_created_skill() {
+    fn refresh_picks_up_a_newly_created_skill() {
         let (_tmp, user, workspace) = fixture();
         let mut loader = scanned_loader(&user, &workspace);
         assert!(loader.skills().is_empty());
@@ -2040,7 +2045,7 @@ mod tests {
             "new-skill",
             "---\nname: new-skill\ndescription: New\n---\nbody\n",
         );
-        loader.scan();
+        loader.refresh();
 
         assert_eq!(loader.get("new-skill").unwrap().description, "New");
     }
@@ -2244,8 +2249,8 @@ mod tests {
         );
 
         std::fs::remove_dir_all(workspace.join("deploy")).unwrap();
-        loader.scan();
-        let user_skill = loader.get("deploy").expect("user skill after rescan");
+        loader.refresh();
+        let user_skill = loader.get("deploy").expect("user skill after refresh");
         assert_eq!(user_skill.source, SkillSource::User);
         assert_ne!(user_skill.dir, workspace_skill.dir);
 

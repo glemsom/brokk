@@ -46,9 +46,10 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`), active-contract (`context.contracts.json`), and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, trim/compaction state transitions/file effects, and the sealed maintenance-pass lifecycle inherited from the smart-zone plan through transaction settlement, outcome/backoff persistence, failure audit, and provider-rejection revert, with no per-call session or codec arguments |
 | `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, growth/savings/outcome arithmetic, persisted maintenance state, and pass-trigger/outcome classification with credential-redacted failure reasons; no IO or runtime orchestration |
 | `src/maintenance.rs` | single orchestration interface for context-maintenance passes across automatic, manual, and last-resort triggers: passes the policy/trigger/system into the working-context pass lifecycle, drives trim-then-compact, performs the isolated compaction summary call, accounts and emits compaction usage, emits settled notices, and shapes the classified `PassReport` |
-| `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning; argv and the child `Command` are projections of it |
+| `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning, and shared git-hook warning state; argv and the child `Command` are projections of it |
+| `src/git_hooks.rs` | before/after snapshots of workspace git hook machinery (`core.hooksPath`, local config includes, default and configured hook directories) and the warning diff used by `bash`/turn/trust rail |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
-| `src/bash.rs` | `bash` tool schema, execution, and owner-only no-follow output capture |
+| `src/bash.rs` | `bash` tool schema, execution, owner-only no-follow output capture, and git-hook change detection around each command |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth, shared provider-error snippet formatting and credential redaction |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
@@ -67,7 +68,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/failure.rs` | pure failed-round recovery rule table (overflow compaction, tool-call repair, bounded backoff) consumed by the turn loop; async recovery actions are driven by `src/turn.rs` through `src/maintenance.rs` |
 | `src/prompt.rs`, `templates/` | versioned system prompt template, single-pass sanitising renderer, trust-tier contract, initial-context renderer |
 | `templates/builtin-skills/` | embedded `SKILL.md` capability contracts (non-overwritable) |
-| `src/skills.rs` | skill loader, frontmatter, catalog, trust-labelled activation payload, delivery-kind bookkeeping, embedded builtin skills |
+| `src/skills.rs` | skill loader frozen at session start with explicit refresh, frontmatter, catalog, trust-labelled activation payload, delivery-kind bookkeeping, embedded builtin skills |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, advisory/untrusted provenance rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
@@ -82,11 +83,11 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/replay.rs` | resume transcript replay: persisted transcript events converted to agent events and applied to the main tab before the first draw, with a resume notice and a 200-event cap |
 | `src/tui/theme.rs` | fixed brand palette and style constructors shared by every surface |
 | `src/tui/palette.rs` | `Ctrl+K` command palette |
-| `src/tui/skill_picker.rs` | composer `/` skill picker |
+| `src/tui/skill_picker.rs` | composer `/` skill picker over the frozen catalog, with the explicit refresh built-in row |
 | `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
 | `src/tui/settings.rs` | settings overlay for non-secret configuration, including explicit workspace `.mcp.json` confirmation warning |
-| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, MCP servers, skills, face image |
+| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, control-plane caller posture, provenance, instructions, MCP servers, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/pixel.rs` | pixel-chrome choreography: capabilities, resolved pixel mode, chrome and inline controllers, and the per-frame plan/revalidate/flush ordering |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1968 |
@@ -1395,6 +1396,9 @@ impl Sandbox {
     pub fn writable(&self) -> &WritablePaths;
     pub fn tmp_source(&self) -> &Path;                  // host source bound at /tmp
     pub fn tmp_env(&self) -> &Path;                     // /tmp/<session-dir-basename>
+    pub fn resource_limits(&self) -> &ResourceLimits;
+    pub fn child_limits(&self) -> &[ResourceLimit];
+    pub fn with_resource_limits(&self, limits: ResourceLimits) -> Self;
     pub fn describe_paths(&self) -> String;
     pub fn share_net(&self) -> bool;                 // currently always true
     pub fn brokk_exe(&self) -> &Path;
@@ -1414,6 +1418,20 @@ pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh"; // shadow copy of host /etc
 pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
 pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
+
+pub const DEFAULT_MAX_PROCESSES: u64 = 4_096;          // RLIMIT_NPROC
+pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024; // RLIMIT_FSIZE
+pub const DEFAULT_SCRATCH_LIMIT_BYTES: u64 = 512 * 1024 * 1024; // session scratch
+
+pub struct ResourceLimit { pub resource: libc::__rlimit_resource_t, pub soft: u64, pub hard: u64 }
+pub struct ResourceLimits {
+    pub max_processes: u64,
+    pub max_file_size_bytes: u64,
+    pub scratch_bytes: u64,
+}
+impl ResourceLimits {
+    pub fn child_limits(&self) -> Vec<ResourceLimit>;
+}
 ```
 
 Sandbox construction consumes the session's `SessionLayout` as its single
@@ -1474,6 +1492,31 @@ instead: that variable is not redirected, and an explicit host value is
 forwarded to the sandbox so tools use the path the user made writable (for
 example `~/.cache` for persistent Cargo builds). The unsafe posture does not
 redirect XDG variables; it inherits the host XDG environment naturally.
+
+Resource limits are sandbox-owned structure (`ResourceLimits` on `Sandbox`),
+with defaults applied to every posture and a `with_resource_limits` seam for
+tests and embedders. `bash::execute` applies the derived `ResourceLimit` list
+in the existing child-setup `pre_exec` hook (with `RLIMIT_CORE` at zero),
+setting soft and hard equal so the child cannot raise a limit back up. A
+`setrlimit` failure aborts the spawn (fail closed) and is returned as a
+model-visible command-error `BashOutcome` with exit code 1, not a harness
+error; the failure is logged. The file-size limit is reported in the status
+line as `file size limit exceeded` whether the parent sees `SIGXFSZ` or the
+shell converts it to exit code 153. On hosts whose account already exceeds
+`RLIMIT_NPROC`, child setup fails closed rather than raising the limit.
+
+The session scratch ceiling is enforced independently of per-command limits
+because the fillable resource is the directory, not any one process: the host
+samples total regular-file bytes under the layout's scratch directory every
+25 ms while a command runs, checks again before and after execution, and on
+breach kills the process group, removes files largest-first (using
+`symlink_metadata`, never following symlinks) until the total is back under
+the cap, logs a warning with removed bytes, and reports `scratch directory
+limit exceeded` in the command status with exit code 1. Overshoot between
+samples is bounded by the poll interval and is reclaimed before the call
+returns, so the host volume is not left filled. The command status line and
+`bash` tool description carry the active limits so the model and user see them
+at the point they bite.
 
 Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
 Keyring forwarding section below for the runtime and lifetime contract.
@@ -1585,6 +1628,36 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   directory.
 - The unsafe posture is unaffected: no binds, host environment inherited.
 
+### Workspace git hook protection
+
+The workspace is writable by design, including `.git`. A sandboxed command
+could otherwise plant an executable hook or repoint `core.hooksPath` at a
+directory outside the repository, and that code would run on the next
+host-side git operation outside the sandbox. Brokk uses detection rather than
+blocking writes: it never changes mounts for this and does not interfere with
+legitimate host hook editing or repository tooling.
+
+- Around every `bash` call, `src/git_hooks.rs` snapshots the workspace
+  repository's hook machinery: the resolved git directory (including `.git`
+  files/`gitdir:` links and linked-worktree `commondir`), the effective local
+  `core.hooksPath` from `config`/`config.worktree` (following local
+  `include.path` entries), the default `hooks/` directory, and any directory
+  named by `core.hooksPath`. Hook entries record type, executable bit, size,
+  and content fingerprint; `.sample` files are ignored because git never
+  executes them.
+- A change to either the hooks directory contents or `core.hooksPath` yields a
+  `GitHookWarning` detailing the affected path(s)/config value. The snapshot is
+  taken before and after each command, so host edits between commands are not
+  attributed to the agent.
+- Detection covers both planting/modifying hook code in the repository and
+  repointing `core.hooksPath` at an external directory (or planting a hook
+  there). It is deliberately advisory: the host files are not blocked, and
+  ordinary workspace writes and host hook edits are unaffected.
+- The warning is stored on the live `Sandbox` (shared across clones/subagents),
+  returned on `BashOutcome::git_hook_warning`, logged with `tracing::warn!`,
+  recorded as a session transcript notice plus `AgentEvent::Notice` by the turn
+  engine, and rendered on the trust rail as `GIT HOOK WARNING`.
+
 ### Keyring forwarding (opt-in)
 
 - `sandbox.forward_keyring` (default `false`) opts into exposing the host
@@ -1642,9 +1715,10 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   `keyring_bus_address`, or the other construction-baked sandbox fields change,
   so an obsolete proxy is shut down once no clone still holds it.
 - Trust rail and settings: the trust rail's `TrustInfo` is derived from live
-  sources on every read. `keyring_forwarding`, `ssh_forwarding`, and
-  `ssh_key_warning` come from the live sandbox (`forwards_keyring()`,
-  `forwards_ssh_agent()`, `ssh_key_hiding_warning()`) and `writable_paths` from
+  sources on every read. `keyring_forwarding`, `ssh_forwarding`,
+  `ssh_key_warning`, and `git_hook_warning` come from the live sandbox
+  (`forwards_keyring()`, `forwards_ssh_agent()`,
+  `ssh_key_hiding_warning()`, `git_hook_warning()`) and `writable_paths` from
   `sandbox.writable().all()`, so after a settings save rebuilds the sandbox
   the rail cannot disagree with the mounts, warnings, or writable paths. The
   posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
@@ -1693,6 +1767,7 @@ pub struct BashOutcome {
     pub timed_out: bool,          // killed at its timeout; exit_code is Some(124)
     pub interrupted: bool,        // killed by Esc; exit_code is Some(124)
     pub elapsed: Duration,        // wall-clock spawn-to-status/capture duration
+    pub git_hook_warning: Option<GitHookWarning>, // hook machinery changed during this call
 }
 
 pub async fn execute(
@@ -1709,14 +1784,30 @@ pub fn format_elapsed(elapsed: Duration) -> String;
 pub const INLINE_CAP_BYTES: usize = 32 * 1024;
 pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
+pub const LIMIT_EXIT_CODE: i32 = 1;
+
+pub fn apply_child_limits(limits: &[ResourceLimit]) -> std::io::Result<()>;
 ```
 
 The `bash` tool schema requires `description` and carries the writing guidance:
 one plain-language sentence in the user's language and active voice, ~5-10
 words, saying what the command does without echoing flags, paths, or command
-text, with worked examples. Missing model descriptions are tolerated as `""`;
-`TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
-transcripts deserialize.
+text, with worked examples. Its tool description also states the resource
+limits (4,096 processes, 256 MiB per file, 512 MiB shared scratch) so the model
+knows the ceilings before a command hits them. Missing model descriptions are
+tolerated as `""`; `TranscriptEvent::ToolCall.description` also defaults to
+`""` so pre-description transcripts deserialize.
+
+Child setup applies the sandbox's resource limits after process-group setup
+and `PR_SET_NO_NEW_PRIVS`: `apply_child_limits` issues each `setrlimit` with
+soft equal to hard and returns an error if any fails, which makes the spawn
+fail closed. A spawn/setup failure is converted into an inline command-error
+`BashOutcome` (exit code `LIMIT_EXIT_CODE`, `error:` text, logged) so the model
+sees a failed tool call rather than a harness crash. The session scratch
+ceiling is host-monitored during execution (25 ms polling) and checked
+before/after each call; exceeding it kills the process group, trims regular
+files largest-first without following symlinks, logs a warning, and reports
+`scratch directory limit exceeded` in the status line.
 
 Output capture lands at `<session>/output/<seq>.log` through hardened host
 state writes: the output root is validated as a real owner-owned directory
@@ -1969,7 +2060,8 @@ explicit workspace/sandbox/profile changes; skill and MCP catalog changes never
 rewrite the stable system prompt or the initial context message. Each runtime
 tracks both catalogs delivered in its initial context and the latest observed
 values via `set_skill_catalog` and `set_mcp_catalog` (both called by the TUI at
-each new turn/compaction boundary and after rescans or host refreshes). Empty
+each new turn/compaction boundary and after explicit skill refreshes or host
+MCP refreshes). Empty
 or whitespace-only MCP catalogs normalize to the explicit none-enabled render,
 matching `initial_context`. At the next turn boundary, before the new user
 prompt, the runtime appends an independent compact `Role::System` harness note
@@ -2638,12 +2730,13 @@ pub struct TuiDeps {
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
     pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
-    pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
+    pub skills: Arc<RwLock<SkillLoader>>,  // frozen at startup; explicit refresh rescans; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub mcp_catalog: String,               // rendered MCP catalog snapshot; blank = explicit none-enabled note
     pub mcp_manager: Option<Arc<McpManager>>, // shared manager; settings save re-resolves it
     pub mcp_catalog_updates: Option<mpsc::UnboundedReceiver<String>>, // host list_changed refresh snapshots; None in tests
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
+    pub control_plane: ctl::ControlPlaneObserver, // shared accepted-caller recorder for the trust rail
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
@@ -2658,14 +2751,18 @@ guarded path idle-only, and replies once after applying that compaction's
 `Done`: `Ok(notice)` on success or a clean `Err(message)` for busy, failure,
 edit-won, or a tab closed/removed before completion. The main and each subagent
 socket share this request channel but tag their own session id, so a subagent's
-`brokk ctl compact` compacts only that subagent's tab.
+`brokk ctl compact` compacts only that subagent's tab. The same session-wide
+observer (`ctl::ControlPlaneObserver`, passed to the main server and each
+subagent server) records accepted callers from every control socket; the rail
+reads a snapshot each frame.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab
 from live sources: shared session facts come from `deps` (posture from
 `sandbox_posture`, SSH/keyring forwarding, SSH key-hiding bypass warning, and
 writable paths from the current sandbox, workspace and branch read from
-`deps.workspace`, and instructions from
-`deps.instructions.rail_lines()`), while the telemetry header's agent name and
+`deps.workspace`, instructions from `deps.instructions.rail_lines()`, and the
+latest control-plane caller posture from `deps.control_plane.snapshot()`),
+while the telemetry header's agent name and
 one cloned `TabTelemetry` value come from the active tab's
 `TabSessionSnapshot::telemetry()`. There is no mutable session-level `TrustInfo`
 cache to refresh; each frame derives one snapshot and reuses it for the rail,
@@ -2758,7 +2855,9 @@ The TUI owns:
   provenance tags in the same healthy/warning accents.
   When SSH key hiding is requested but bypassed, a warning-accent
   `SSH KEY WARNING` card appears between posture and telemetry with the
-  warning text and drops only when the rail has no room. Posture, writable
+  warning text and drops only when the rail has no room. A warning-accent
+  `GIT HOOK WARNING` card appears in the same place when a sandboxed command
+  changed workspace hook machinery or `core.hooksPath`. Posture, writable
   paths, project instructions, and MCP servers stay session-wide. Wide rails
   place the two gauges side by side; short rails fall back to inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
@@ -2854,7 +2953,7 @@ impl InputOwner {
     pub fn open_settings(&mut self, config: &Config);
     pub fn open_palette(&mut self);
     pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize);
-    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader);
+    pub fn open_skill_picker(&mut self, loader: &SkillLoader);
     pub fn open_zoom(&mut self, attachment: Attachment);
     pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command>;
     pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command>;
@@ -3100,11 +3199,17 @@ face and text) with the elevated fill one step above the trust card, a
 `fill` gradient, a low-alpha border gradient in the section's semantic accent, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
-(`rail:posture`, `rail:ssh_warning`, `rail:telemetry`, `rail:provenance`,
-`rail:instructions`, `rail:mcp`, `rail:skills`). The `rail:ssh_warning` card is
+(`rail:posture`, `rail:ssh_warning`, `rail:git_hook_warning`, `rail:control`,
+`rail:telemetry`, `rail:provenance`, `rail:instructions`, `rail:mcp`,
+`rail:skills`). The `rail:ssh_warning` and `rail:git_hook_warning` cards are
 planned between posture and telemetry only when the live sandbox reports an
-SSH key-hiding bypass, sized to its wrapped warning text and dropped only when
-no room remains. The `rail:mcp` card is planned only when MCP
+SSH key-hiding bypass or hook-machinery change respectively, sized to their
+wrapped warning text and dropped only when no room remains. The `rail:control`
+card is planned after those warning cards and before telemetry only once a
+control-plane caller has been recorded; it shows the latest caller's
+`HOST`/`SANDBOX`/`UNKNOWN` origin, method, and recorded counts, with a neutral
+accent for host callers and the warning accent for sandbox or unclassified
+callers. The `rail:mcp` card is planned only when MCP
 servers are configured/active (after instructions, before skills), so an
 unconfigured session adds no empty card and existing empty-rail snapshots stay
 unchanged. The
@@ -3654,7 +3759,14 @@ cannot cover it.
   `{"v":1,"method":"...","params":{...}}`, reply
   `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
   The server accepts one request per connection and rejects connections from a
-  different uid. The private session directory is masked from the sandbox, with
+  different uid. Each accepted peer is classified as host- or
+  sandbox-originated from kernel evidence only: the `SO_PEERCRED` peer pid's
+  `/proc/<pid>/ns/user` is compared with the server's own user namespace, so
+  environment, working directory, and request fields cannot influence it.
+  Accepted callers are logged with their origin and recorded in the
+  session-wide `ControlPlaneObserver`; the trust rail's `CONTROL PLANE` card
+  (`rail:control`) reports the latest caller's origin, method, and counts. The
+  private session directory is masked from the sandbox, with
   only the socket exposed as a read-only file bind over a read-only parent
   mount, so sandboxed clients can connect but cannot unlink or replace it.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable;
@@ -3710,7 +3822,7 @@ cannot cover it.
   system prompt/sandbox taken at spawn time, so later main-agent settings
   changes do not leak into running or follow-up subagent turns. `SubagentManagerParams.skills` shares the TUI's live `SkillLoader`:
   each spawn reads the current catalog for its initial context, while existing
-  subagent runtimes in TUI tabs receive the rescan catalog through
+  subagent runtimes in TUI tabs receive the explicitly refreshed catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
   boundary. Likewise, live main and subagent runtimes receive MCP catalog
   refreshes through `set_mcp_catalog`; each spawn also reads the shared MCP
@@ -4021,7 +4133,7 @@ cannot cover it.
   catalog updated:` note appended at turn boundaries without rewriting the
   system prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
   parallel `[harness] MCP catalog updated:` note with the same
-  normalization/empty-state rules. A catalog rescan updates
+  normalization/empty-state rules. An explicit skill refresh updates
   every live runtime's (main and subagent) pending skills catalog via
   `set_skill_catalog`; host MCP refreshes update every live runtime via
   `set_mcp_catalog`. Neither rewrites or pushes the system prompt; new turns
@@ -4030,7 +4142,15 @@ cannot cover it.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
-  the log file) and skip; rescan when `/` opens.
+  the log file) and skip. The catalog is scanned once at session start and
+  frozen for the life of the session, so opening `/` never rescans and a skill
+  file written mid-session cannot enter the catalog or become activatable until
+  the user explicitly refreshes. Refresh is discoverable as `/refresh-skills`
+  (main-tab slash command), the `refresh-skills` built-in row in the `/`
+  picker, and `Refresh skills` in the Ctrl+K palette; it rescans both roots,
+  broadcasts the updated catalog to live runtimes, and leaves active-contract
+  bookkeeping (session activation identities and working-context bookmarks)
+  untouched.
 - Builtin skills (`SkillSource::Builtin`) are `mcp`, `subagents`, and `web-fetch`
   — the capability contracts the model cannot discover on its own. They are
   embedded with `include_str!` from `templates/builtin-skills/<name>/SKILL.md`
@@ -4298,7 +4418,14 @@ busy glow.
   refusal containment, timeout and client-kill cancellation, SSE
   `tools/list_changed` delivery, server-request decline, and HTTP config
   validation naming the offending server.
-- bash execution/output capture (inline boundary, pointer, 64 MiB cap).
+- bash execution/output capture (inline boundary, pointer, 64 MiB cap), git-hook
+  detection for planted hooks and external `core.hooksPath` repointing
+  (including real bwrap smoke where user namespaces are available and
+  non-warning checks for ordinary writes and host hook edits), plus resource
+  limits: child-setup rejects an unappliable `setrlimit` and reports it as a
+  model-visible command error, process/file-size ceilings apply in the child,
+  scratch ceiling is monitored, stopped, trimmed to the cap and reported, and
+  real-bwrap smoke coverage for file-size and scratch limits.
 - sandbox argv and real bwrap runs where available, including session-layout
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
@@ -4346,7 +4473,9 @@ busy glow.
   reporting without persisting.
 - provider adapters against fixture SSE events.
 - prompt renderer snapshots and hostile dynamic-value tests.
-- skill loader (collision, malformed, rescan, trust labels, activation kind).
+- skill loader (collision, malformed, explicit refresh, frozen picker catalog,
+  mid-session skill exclusion, active-contract survival, trust labels,
+  activation kind).
 - TUI frames via `ratatui::backend::TestBackend` + insta.
 - Tab closing through every surface: `Ctrl+W`, the palette, mission-control
   `x`/`Delete`, card close affordances, and close-all-finished; running-tab

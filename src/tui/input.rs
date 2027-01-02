@@ -25,7 +25,7 @@ use crate::tui::transcript::{Hitbox, HitboxAction, LinkTarget, PRIORITY_TRANSCRI
 use crate::tui::trust_panel::CopyField;
 use crate::tui::TabId;
 
-use super::{is_compact_command, parse_skill_command, App};
+use super::{is_compact_command, is_refresh_skills_command, parse_skill_command, App};
 
 pub(crate) const SELECTION_DRAG_HINT: &str = "release to copy · Esc cancel";
 
@@ -99,6 +99,8 @@ pub enum Command {
     },
     /// Run manual context compaction on the active tab.
     Compact,
+    /// Rescan skill files and broadcast the updated catalog to live runtimes.
+    RefreshSkills,
     InvokeSkill {
         skill: Skill,
         args: String,
@@ -329,7 +331,7 @@ impl InputOwner {
         self.mission.open(tab_count, active_tab);
     }
 
-    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader) {
+    pub fn open_skill_picker(&mut self, loader: &SkillLoader) {
         self.close_zoom();
         self.picker.open(loader);
     }
@@ -511,16 +513,28 @@ impl App {
             return;
         }
         self.clear_inline_images();
+        let loader = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.input.open_skill_picker(&loader);
+    }
+
+    /// Explicitly rescans skill files and broadcasts the updated catalog to
+    /// every live runtime for delivery at its next turn boundary.
+    pub fn refresh_skills(&mut self) {
         let catalog = {
             let mut loader = self
                 .deps
                 .skills
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.input.open_skill_picker(&mut loader);
+            loader.refresh();
             loader.catalog()
         };
         self.broadcast_skill_catalog(catalog);
+        self.set_status("skills refreshed", Duration::from_secs(3));
     }
 
     pub fn open_zoom(&mut self, id: &str) -> bool {
@@ -573,6 +587,10 @@ impl App {
             }
             Submit { prompt, receipt } => Submit { prompt, receipt },
             Compact => Compact,
+            RefreshSkills => {
+                self.refresh_skills();
+                None
+            }
             InvokeSkill { skill, args } => InvokeSkill { skill, args },
             OpenLink(target) => {
                 let raw = match &target {
@@ -978,6 +996,9 @@ impl App {
         self.input.autocomplete.close();
         if self.active_tab() == 0 && is_compact_command(&text) {
             return Command::Compact;
+        }
+        if self.active_tab() == 0 && is_refresh_skills_command(&text) {
+            return self.apply_command(Command::RefreshSkills);
         }
         if self.active_tab() == 0 && self.attachments.is_empty() {
             if let Some((name, args)) = parse_skill_command(&text) {
