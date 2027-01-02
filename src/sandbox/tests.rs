@@ -990,6 +990,61 @@ fn the_ssh_shadow_carries_the_non_secret_files_only() {
 }
 
 #[test]
+fn the_ssh_shadow_refuses_symlinked_entries() {
+    let fixture = Fixture::new();
+    let shadow = fixture.session_tmp.join(SHADOW_SSH_DIR);
+    let outside_secret = fixture._tmp.path().join("outside-secret");
+    fs::write(&outside_secret, "OUTSIDE SECRET\n").unwrap();
+
+    // Symlinks carrying safe SSH filenames, one pointing at a private key in
+    // the same directory and one outside the SSH directory entirely.
+    fs::remove_file(fixture.host_ssh_dir.join("config")).unwrap();
+    std::os::unix::fs::symlink(
+        fixture.host_ssh_dir.join("id_ed25519"),
+        fixture.host_ssh_dir.join("config"),
+    )
+    .unwrap();
+    fs::remove_file(fixture.host_ssh_dir.join("known_hosts")).unwrap();
+    std::os::unix::fs::symlink(&outside_secret, fixture.host_ssh_dir.join("known_hosts")).unwrap();
+
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let argv = sandbox.argv("true");
+
+    for name in ["config", "known_hosts"] {
+        assert!(
+            !shadow.join(name).exists(),
+            "symlinked {name} was copied into the shadow: {shadow:?}"
+        );
+        assert!(
+            fs::symlink_metadata(shadow.join(name)).is_err(),
+            "symlinked {name} left an entry in the shadow"
+        );
+    }
+    for entry in fs::read_dir(&shadow).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(
+            metadata.file_type().is_file(),
+            "non-regular entry in shadow: {path:?}"
+        );
+        let contents = fs::read(&path).unwrap();
+        assert!(
+            !contents.windows(b"SECRET".len()).any(|w| w == b"SECRET"),
+            "secret material reached the shadow at {path:?}"
+        );
+    }
+    assert!(
+        !argv
+            .iter()
+            .any(|arg| arg == outside_secret.to_str().unwrap()
+                || arg == fixture.host_ssh_dir.join("id_ed25519").to_str().unwrap()),
+        "a symlink target was bound into the sandbox: {argv:?}"
+    );
+    assert!(shadow.join("id_ed25519.pub").is_file());
+}
+
+#[test]
 fn a_missing_ssh_directory_still_gets_an_empty_tmpfs() {
     let fixture = Fixture::new();
     let sandbox = legacy_build_with_etc_ssh(
@@ -3179,6 +3234,84 @@ async fn real_bwrap_descendant_writable_path_disables_ssh_hiding_with_a_warning(
         "probe\n",
         "the descendant writable path did not reach the host"
     );
+}
+
+/// End-to-end proof that symlinked entries named like safe SSH files are not
+/// materialized into the shadow, so their targets stay unreadable.
+#[tokio::test]
+async fn real_bwrap_ssh_shadow_skips_symlinked_entries() {
+    let tmp = real_tempdir();
+    let workspace = tmp.path().join("workspace");
+    let session_tmp = tmp.path().join("session");
+    let scratch = tmp.path().join("scratch");
+    let home = tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    let outside_secret = tmp.path().join("outside-secret");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&session_tmp).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(ssh.join("config"), "Host *.test\n").unwrap();
+    fs::write(ssh.join("known_hosts"), "example.test ssh-ed25519 AAAA\n").unwrap();
+    fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA tester\n").unwrap();
+    fs::write(ssh.join("id_ed25519"), "SECRET KEY\n").unwrap();
+    fs::write(&outside_secret, "OUTSIDE SECRET\n").unwrap();
+    fs::remove_file(ssh.join("config")).unwrap();
+    std::os::unix::fs::symlink(ssh.join("id_ed25519"), ssh.join("config")).unwrap();
+    fs::remove_file(ssh.join("known_hosts")).unwrap();
+    std::os::unix::fs::symlink(&outside_secret, ssh.join("known_hosts")).unwrap();
+
+    let mut host = HashMap::new();
+    host.insert(
+        OsString::from("PATH"),
+        std::env::var_os("PATH").unwrap_or_default(),
+    );
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+
+    let sandbox = legacy_build(
+        &Config::default(),
+        &workspace,
+        &session_tmp,
+        &scratch,
+        Posture::Bubblewrap,
+        &std::env::current_exe().unwrap(),
+        &host,
+    )
+    .unwrap();
+    assert!(sandbox.hides_ssh_keys());
+
+    let script = "ls -A \"$HOME/.ssh\" | sort | tr '\\n' ' '; echo; \
+         cat \"$HOME/.ssh/config\" 2>/dev/null || echo config-absent; \
+         cat \"$HOME/.ssh/known_hosts\" 2>/dev/null || echo known-hosts-absent";
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sandbox.command(script).output(),
+    )
+    .await
+    {
+        Ok(output) => output.unwrap_or_else(|error| panic!("failed to spawn bwrap: {error}")),
+        Err(_) => panic!("ssh shadow symlink smoke test timed out"),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!("skipping ssh shadow symlink smoke test: user namespaces unavailable: {stderr}");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "ssh shadow symlink smoke failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert_eq!(
+        stdout.lines().next().unwrap_or("").trim(),
+        "id_ed25519.pub",
+        "symlinked entries leaked into the sandbox's ~/.ssh: {stdout}"
+    );
+    assert!(stdout.contains("config-absent"), "{stdout}");
+    assert!(stdout.contains("known-hosts-absent"), "{stdout}");
+    assert!(!stdout.contains("SECRET"), "{stdout}");
 }
 
 #[tokio::test]

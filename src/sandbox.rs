@@ -11,8 +11,10 @@
 //! exposed on a non-writable parent.
 //!
 //! Private SSH key material is hidden from the sandbox by a tmpfs over
-//! `$HOME/.ssh` with the non-secret files re-bound over it, because a
+//! `$HOME/.ssh` with the non-secret regular files re-bound over it, because a
 //! readable key is exfiltratable while an agent is only a signing oracle.
+//! Symlinked and other non-regular `~/.ssh` entries are skipped, never copied
+//! through.
 //!
 //! Writable binds normally shadow a host path with itself; `/tmp` is the one
 //! whose source is elsewhere, the parent session's scratch dir, so short
@@ -1371,11 +1373,12 @@ fn file_name(path: &Path) -> OsString {
 /// Creates (or refreshes) the user-owned shadow copy of the non-secret files
 /// under the user's `~/.ssh` and returns its path.
 ///
-/// Only the public half of SSH is copied: `config`, `known_hosts`, and
-/// `*.pub`. Private keys stay on the host because anything a sandboxed command
-/// can read it can send out; the forwarded agent is the signing oracle. A
-/// missing `~/.ssh` yields an empty copy, since the tmpfs covers the target
-/// either way.
+/// Only genuine regular files are copied: `config`, `known_hosts`, and
+/// `*.pub`, never through symlinks; symlinked and other non-regular entries
+/// are skipped. Private keys stay on the host because anything a sandboxed
+/// command can read it can send out; the forwarded agent is the signing
+/// oracle. A missing `~/.ssh` yields an empty copy, since the tmpfs covers the
+/// target either way.
 fn create_shadow_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
     let dest = session_tmp.join(SHADOW_SSH_DIR);
     // A stale copy is fully replaced: the tmpfs hides whatever the copy does
@@ -1417,9 +1420,7 @@ fn create_shadow_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
         if !is_non_secret_ssh_file(&entry.file_name(), &path) {
             continue;
         }
-        // Metadata follows symlinks and the copy is a regular file either way:
-        // ssh rejects config files it did not stat as its own.
-        std::fs::copy(&path, dest.join(file_name(&path))).map_err(|source| {
+        copy_regular_file_no_follow(&path, &dest.join(file_name(&path))).map_err(|source| {
             Error::other(format!(
                 "cannot copy {} into the SSH key-hiding shadow: {source}",
                 path.display()
@@ -1429,17 +1430,45 @@ fn create_shadow_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Copies `src` to `dst` only if `src` is a regular file, opening it with
+/// `O_NOFOLLOW` so a symlink swapped in after the metadata check is not
+/// dereferenced. The opened descriptor is re-checked as a regular file so a
+/// FIFO or device cannot block or leak.
+fn copy_regular_file_no_follow(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    if !source.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut destination = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    std::io::copy(&mut source, &mut destination)?;
+    Ok(())
+}
+
 /// Whether an `~/.ssh` entry is safe and useful to re-bind inside the
 /// sandbox: a regular file named `config`, `known_hosts`, or ending in `.pub`.
-/// Symlinked directories are excluded by the regular-file check.
+/// Symlinks, directories, and other non-regular entries are skipped; the
+/// check uses `lstat` and never follows a symlink.
 fn is_non_secret_ssh_file(name: &OsStr, path: &Path) -> bool {
     let name = name.to_string_lossy();
     let known = name == "config" || name == "known_hosts";
     if !(known || name.ends_with(".pub")) {
         return false;
     }
-    std::fs::metadata(path)
-        .map(|metadata| metadata.is_file())
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
         .unwrap_or(false)
 }
 
@@ -1451,7 +1480,11 @@ fn shadow_files_in(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_file())
+        .filter(|path| {
+            std::fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_file())
+                .unwrap_or(false)
+        })
         .collect();
     files.sort();
     files

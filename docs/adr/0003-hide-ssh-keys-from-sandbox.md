@@ -34,7 +34,10 @@ Hide the keys by default: `sandbox.hide_ssh_keys` (default `true`).
   tmpfs, mirroring the existing `shadow-etc-ssh` pattern: `~/.ssh/config`,
   `~/.ssh/known_hosts`, and `*.pub` public keys are copied into the
   harness-private session-directory shadow area (not writable from the
-  sandbox) at construction and bound read-only. Public keys
+  sandbox) at construction and bound read-only. Only genuine regular files
+  are copied: entry safety is decided without following symlinks and the
+  source is opened with `O_NOFOLLOW`, so symlinked and other non-regular
+  entries are skipped even when named like a safe SSH file. Public keys
   are kept deliberately — they are public by definition and needed for commit
   signing.
 - With hiding on, authentication proceeds through the forwarded agent, the
