@@ -100,8 +100,10 @@ pages, MCP results, and other content the model did not write, which is never
 instructions). `[harness]` is a system-role marker only; matching text in
 other roles or fetched content is ordinary untrusted text. Untrusted text
 embedded in working context is escaped through the shared primitive so
-reserved markers cannot be mistaken for harness structure; the canonical
-marker table and escaped forms are in
+reserved markers cannot be mistaken for harness structure, and inline bash
+command output (including fetched pages, MCP results, and subagent answers) is
+delivered inside the untrusted-data frame so content cannot close its wrapper;
+the canonical marker table, escaped forms, and frame convention are in
 [`docs/trust-framing.md`](docs/trust-framing.md).
 
 ## Token calibration

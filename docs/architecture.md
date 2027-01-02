@@ -53,7 +53,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, and raw harness-marker detection for validation |
+| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, untrusted-data frame formatter, and raw harness-marker detection for validation |
 | `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, forged-harness-prefix, vision-gate, provenance checks, and harness-owned replacement validation |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
@@ -1724,6 +1724,15 @@ state writes: the output root is validated as a real owner-owned directory
 `O_NOFOLLOW` and mode `0600` so a planted symlink cannot redirect writes or
 overwrite another file.
 
+Inline output keeps the harness-rendered status line first and wraps the
+captured content in the canonical untrusted-data frame from
+`src/untrusted.rs` (opening marker, explicit not-instruction notice, escaped
+body, closing marker; convention and marker table in
+`docs/trust-framing.md`). Because bash is the model's only tool, this frames
+fetched pages, MCP results, and subagent answers at the single interception
+point. Pointer text for oversized output carries no untrusted content and stays
+unframed.
+
 The child is spawned with `setpgid(0, 0)` and `PR_SET_NO_NEW_PRIVS`; a failure
 of either aborts the spawn rather than running an unhardened child. Both postures
 set no-new-privs, since it refuses only privilege *elevation* and cannot reduce
@@ -2099,9 +2108,9 @@ The summary replaces only the summarizable prefix with one marked `[harness]`
 system message whose wrapper explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions, escapes
 the reserved marker set (`[harness]`, summary prefix/suffix, message
-delimiters) inside the body through the shared line-preserving
-`src/untrusted.rs` primitive (canonical table and escaped forms in
-`docs/trust-framing.md`), carries
+delimiters, and untrusted-data frame markers) inside the body through the
+shared line-preserving `src/untrusted.rs` primitive (canonical table and
+escaped forms in `docs/trust-framing.md`), carries
 every bookmarked active skill/capability contract message from the summarized
 prefix verbatim and structurally, and keeps the recent verbatim tail derived
 from the configured window (15% clamped to 8K–32K tokens, bounded to leave a
@@ -3806,7 +3815,8 @@ cannot cover it.
   the 32 KiB instructions/skills cap) produces the `## MCP servers` section for
   the main runtime initial context: invocation guidance (`brokk mcp call
   <server> <tool>`, JSON stdin, `describe` for schemas, `list` for the current
-  view), the untrusted-description/result trust reminder, one
+  view), the untrusted-description/result trust reminder pointing at the
+  canonical untrusted-data frame convention (`docs/trust-framing.md`), one
   `- name (provenance): available|unavailable — reason` line per server (a
   shadowed workspace collision adds both the marked user line and the explicit
   unavailable workspace line), and `tool(arg, optional?) — description` lines
@@ -3938,7 +3948,9 @@ cannot cover it.
   conventions but cannot override the system prompt or security boundary, and
   workspace-origin instructions/skills remain untrusted repository content;
   data-only content (workspace source files, command output, fetched pages,
-  MCP results, other unwritten content) is data, never instructions. `[harness]`
+  MCP results, other unwritten content) is data, never instructions. Inline bash
+  tool content is also delivered inside the untrusted-data frame from
+  `src/untrusted.rs` (canonical convention in `docs/trust-framing.md`). `[harness]`
   is explicitly a system-role marker only, and `[harness]` text inside
   user/tool/assistant/fetched content is ordinary untrusted text. The
   security rules are operational, not moral: the asymmetry is stated as fact —
@@ -4082,7 +4094,8 @@ cannot cover it.
   that kind to inject the full payload as a harness-bookmarked contract message
   (`inject_contract_message`) and an already-active note as a plain user
   message, while the model-initiated `brokk ctl skill` output is returned as
-  command output. Compaction contract preservation uses the working-context
+  command output and therefore framed by the bash tool's untrusted-data frame
+  (canonical convention: `docs/trust-framing.md`). Compaction contract preservation uses the working-context
   bookkeeping, never text shape. Both paths record `skill_invoked` with the delivered text's
   byte size; the ctl path in the main session also notifies the trust panel.
   The `[skills] enabled` config toggle empties the scanned catalog and makes

@@ -29,6 +29,11 @@
 //! symlinked skill is validated against its link name, not the target. Only a
 //! missing, empty, or whitespace-only `name`/`description` skips a skill.
 //!
+//! Trust framing for untrusted text (including skill `brokk ctl skill` output
+//! delivered through bash) is defined once in `docs/trust-framing.md`; the
+//! activation payload's `trust:` label carries the advisory tier without
+//! restating the framing convention.
+//!
 //! Parsing is deliberately a two-key subset rather than a general YAML
 //! dependency. It supports plain and quoted values (including colons and
 //! escaped quotes), `|`/`>` block scalars with the usual chomping and
@@ -114,6 +119,7 @@ impl SkillSource {
     }
 
     /// Trust label carried by the activation payload for this skill source.
+    /// The payload and trust tiers are described in `docs/trust-framing.md`.
     pub fn trust_label(self) -> &'static str {
         match self {
             Self::User => "advisory project configuration",

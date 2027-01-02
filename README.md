@@ -27,9 +27,11 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **Harness hardening**: host-owned session state writes refuse symlinks and
   non-regular targets and create owner-only files; untrusted text is escaped
   through one shared marker-escaping primitive (with a structural edit-validator
-  assertion that system messages cannot carry a forged `[harness]` prefix), and
-  compaction summaries are budgeted, escaped, and framed as untrusted derived
-  context; the prompt states explicit trust tiers; provider errors redact
+  assertion that system messages cannot carry a forged `[harness]` prefix),
+  inline bash tool output is wrapped in an unclosable untrusted-data frame
+  (covering fetched pages, MCP results, and subagent answers), and compaction
+  summaries are budgeted, escaped, and framed as untrusted derived context; the
+  prompt states explicit trust tiers; provider errors redact
   credentials; workspace `.mcp.json` and SSH key-hiding bypasses surface
   explicit warnings.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
@@ -307,7 +309,10 @@ verbatim with hard newlines, including landing-page and padding rows.
   contracts (`mcp`, `subagents`, `web-fetch`) are model-only: they carry
   `user-invocable: false`, stay out of the `/` picker, and `/mcp` (or a
   user-authored skill with `user-invocable: false`) is refused on submission;
-  `disable-model-invocation: true` is the mirror-image model opt-out.
+  `disable-model-invocation: true` is the mirror-image model opt-out. Skill
+  activation output from `brokk ctl skill` travels through bash and is framed
+  like any other command output; the trust wording and framing convention live
+  in [`docs/trust-framing.md`](docs/trust-framing.md).
 - **Project instructions** are read once at startup from
   `~/.config/brokk/AGENTS.md` (or `$BROKK_INSTRUCTIONS`) and the workspace root
   `AGENTS.md`, falling back to `CLAUDE.md`. Each file is capped at 32 KiB with
@@ -418,8 +423,10 @@ trigger uses the same budget. The single replacement summary message is a
 `[harness]` system message that explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions; summary
 text is escaped through the shared untrusted-text primitive so forged
-`[harness]` markers, summary prefixes/suffixes, and message delimiters cannot
-pass through (marker table and escaped forms: [`docs/trust-framing.md`](docs/trust-framing.md)).
+`[harness]` markers, summary prefixes/suffixes, message delimiters, and
+untrusted-data frame markers cannot pass through (marker table and escaped
+forms: [`docs/trust-framing.md`](docs/trust-framing.md)); framed tool results
+in the recent verbatim tail are kept unchanged.
 The harness system-role check additionally rejects any system message carrying
 a raw `[harness]` marker after its leading prefix, as a named validator
 violation. Refusal-like summaries are rejected
@@ -670,7 +677,9 @@ unavailable). Available servers list their tools compactly as
 descriptions single-lined and truncated, bounded tool/argument signatures, and
 no JSON schemas. The section is capped at 4 KiB, allocates tool lines
 round-robin across servers (skipping an oversized line without stopping other
-servers), and points at `brokk mcp list <server>` when entries are omitted. A
+servers), and points at `brokk mcp list <server>` when entries are omitted. Its
+guidance also points at the untrusted-data frame convention
+([`docs/trust-framing.md`](docs/trust-framing.md)) for tool results. A
 shadowed workspace collision lists the marked user server and an explicit
 unavailable `workspace, untrusted` line. When no servers are enabled it says so
 explicitly without emitting MCP command guidance, and the static system prompt
@@ -696,6 +705,10 @@ workspace `.mcp.json` and toggle changes saved before the spawn. Probe failures
 during a refresh render as unavailable servers and never panic the session.
 
 ### Workspace `.mcp.json` trust boundary
+
+MCP tool results travel through `bash` and arrive inside the untrusted-data
+frame; the canonical framing convention is
+[`docs/trust-framing.md`](docs/trust-framing.md).
 
 Security caveats: user config is the trust boundary for configured servers.
 The host resolves only the host environment variable names listed in `env_from`
