@@ -12,6 +12,7 @@ use ratatui::layout::Rect;
 use crate::attachment::{self, AttachmentOrigin, ClipboardPush};
 use crate::config::Config;
 use crate::skills::{Skill, SkillLoader};
+use crate::tui::approval::ApprovalPane;
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::ComposerAction;
 use crate::tui::inline_images::ZoomImage;
@@ -32,6 +33,7 @@ pub(crate) const SELECTION_DRAG_HINT: &str = "release to copy · Esc cancel";
 /// A modal or anchored surface that can take input from the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputSurface {
+    Approval,
     Settings,
     SkillPicker,
     CommandPalette,
@@ -121,6 +123,8 @@ pub enum Command {
     MissionHome,
     MissionEnd,
     CloseFinishedTabs,
+    ApproveControlPlane,
+    DenyControlPlane,
     Settings,
     CloseSettings,
     SaveSettings(Box<Config>),
@@ -194,6 +198,7 @@ pub enum Command {
 // owners remain the established baseline sets (skill picker is keyboard/paste
 // modal only).
 const KEY_PRIORITY: &[InputSurface] = &[
+    InputSurface::Approval,
     InputSurface::Settings,
     InputSurface::SkillPicker,
     InputSurface::CommandPalette,
@@ -203,6 +208,7 @@ const KEY_PRIORITY: &[InputSurface] = &[
 ];
 
 const MOUSE_PRIORITY: &[InputSurface] = &[
+    InputSurface::Approval,
     InputSurface::CommandPalette,
     InputSurface::Settings,
     InputSurface::MissionControl,
@@ -210,6 +216,7 @@ const MOUSE_PRIORITY: &[InputSurface] = &[
 ];
 
 const PASTE_PRIORITY: &[InputSurface] = &[
+    InputSurface::Approval,
     InputSurface::Settings,
     InputSurface::SkillPicker,
     InputSurface::CommandPalette,
@@ -219,6 +226,7 @@ const PASTE_PRIORITY: &[InputSurface] = &[
 /// Owns modal/overlay state and turns key, mouse, and paste input into
 /// [`Command`]s. The shell renders from this state and applies the commands.
 pub struct InputOwner {
+    pub approval: ApprovalPane,
     pub settings: Option<SettingsPane>,
     pub palette: CommandPalette,
     pub mission: MissionControl,
@@ -230,6 +238,7 @@ pub struct InputOwner {
 impl InputOwner {
     pub fn new(autocomplete: Autocomplete) -> Self {
         Self {
+            approval: ApprovalPane::new(),
             settings: None,
             palette: CommandPalette::new(),
             mission: MissionControl::new(),
@@ -256,6 +265,7 @@ impl InputOwner {
 
     fn surface_is_open(&self, surface: InputSurface) -> bool {
         match surface {
+            InputSurface::Approval => self.approval.is_open(),
             InputSurface::Settings => self.settings.is_some(),
             InputSurface::SkillPicker => self.picker.open,
             InputSurface::CommandPalette => self.palette.open,
@@ -270,7 +280,8 @@ impl InputOwner {
     /// Zoom is an input overlay rendered on the shell, not a frame-dimming
     /// overlay, so it is excluded here.
     pub fn overlay_open(&self) -> bool {
-        self.settings.is_some()
+        self.approval.is_open()
+            || self.settings.is_some()
             || self.palette.open
             || self.mission.open
             || self.picker.open
@@ -279,7 +290,11 @@ impl InputOwner {
 
     /// Whether the composer (and the inline transcript beneath it) is unobscured.
     pub fn composer_focused(&self) -> bool {
-        self.settings.is_none() && !self.palette.open && !self.mission.open && !self.picker.open
+        !self.approval.is_open()
+            && self.settings.is_none()
+            && !self.palette.open
+            && !self.mission.open
+            && !self.picker.open
     }
 
     /// The screen card rectangle of the topmost frame overlay, matching what
@@ -290,6 +305,9 @@ impl InputOwner {
         layout: &super::LayoutAreas,
         tab_count: usize,
     ) -> Option<Rect> {
+        if let Some(approval) = self.approval.popup_area(viewport) {
+            return Some(approval);
+        }
         if self.mission.open {
             return crate::tui::mission::overlay_area(viewport, tab_count);
         }
@@ -342,6 +360,7 @@ impl InputOwner {
 
     pub fn handle_paste(&mut self, text: &str) -> Command {
         match self.modal_owner(InputKind::Paste) {
+            Some(InputSurface::Approval) => Command::None,
             Some(InputSurface::Settings) => {
                 let action = self.settings.as_mut().map(|pane| pane.handle_paste(text));
                 self.settings_command(action)
@@ -358,6 +377,11 @@ impl InputOwner {
     pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command> {
         let owner = self.modal_owner(InputKind::Key)?;
         match owner {
+            InputSurface::Approval => Some(match self.approval.handle_key(key) {
+                Some(true) => Command::ApproveControlPlane,
+                Some(false) => Command::DenyControlPlane,
+                None => Command::None,
+            }),
             InputSurface::Settings => {
                 let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
                 Some(self.settings_command(action))
@@ -403,6 +427,7 @@ impl InputOwner {
     pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command> {
         let owner = self.modal_owner(InputKind::Mouse)?;
         let command = match owner {
+            InputSurface::Approval => Command::None,
             InputSurface::CommandPalette => Command::None,
             InputSurface::Settings => {
                 let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
@@ -660,6 +685,14 @@ impl App {
             }
             CloseFinishedTabs => {
                 self.close_finished_tabs();
+                None
+            }
+            ApproveControlPlane => {
+                self.input.approval.resolve(true);
+                None
+            }
+            DenyControlPlane => {
+                self.input.approval.resolve(false);
                 None
             }
             Settings => {

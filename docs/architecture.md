@@ -2695,6 +2695,7 @@ pub struct TuiDeps {
     pub mcp_catalog_updates: Option<mpsc::UnboundedReceiver<String>>, // host list_changed refresh snapshots; None in tests
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
     pub control_plane: ctl::ControlPlaneObserver, // shared accepted-caller recorder for the trust rail
+    pub control_plane_approvals: Option<mpsc::UnboundedReceiver<ctl::ControlPlaneApprovalRequest>>,
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
@@ -2712,7 +2713,15 @@ socket share this request channel but tag their own session id, so a subagent's
 `brokk ctl compact` compacts only that subagent's tab. The same session-wide
 observer (`ctl::ControlPlaneObserver`, passed to the main server and each
 subagent server) records accepted callers from every control socket; the rail
-reads a snapshot each frame.
+reads a snapshot each frame. `control_plane_approvals` carries
+`ControlPlaneApprovalRequest { session_id, origin, method, detail, reply }`
+from the gate on each control socket to the shell's modal host-action
+confirmation. Enter/`y` approves, Esc/`n` denies; the modal shows the calling
+tab name, session id, origin, method, and the affected server/tool, target, or
+subagent name/prompt preview. Multiple requests queue; a request whose caller
+disconnected is pruned on tick and its closed reply is ignored. With no
+receiver (tests or headless), the gate refuses non-host host-privileged calls
+with a clear method error instead of auto-approving.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab
 from live sources: shared session facts come from `deps` (posture from
@@ -3724,6 +3733,18 @@ cannot cover it.
   private session directory is masked from the sandbox, with
   only the socket exposed as a read-only file bind over a read-only parent
   mount, so sandboxed clients can connect but cannot unlink or replace it.
+- Host-privileged methods are gated for non-host peers. `open_in_browser`,
+  `subagent_spawn`, `mcp_call`, `mcp_list`, and `mcp_describe` require explicit
+  user confirmation when the caller is sandbox-originated or unclassified; the
+  TUI modal shows method, calling session name/id, and the affected
+  server/tool, browser target, or subagent name/prompt preview. Denial,
+  headless/unavailable UI, and prompt closure are method errors (exit 1) that
+  name the method and reason; nothing is auto-approved. Routine in-sandbox
+  methods (`skill`, `compact`, `subagent_wait`, `subagent_status`) remain
+  ungated. Host-originated callers take the unchanged path with no prompt and
+  no response-shape changes. The TUI is the only approval source; there is no
+  protocol field or environment/cwd signal a caller can supply to claim host
+  origin.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable;
   `brokk mcp` adds 4 for unknown server/tool. Errors that should map to exit 4
   carry the additive response field `"error_kind":"not_found"`; ordinary
@@ -3738,7 +3759,8 @@ cannot cover it.
   those roots (main and each subagent get their own), so a sandboxed model
   cannot use the host opener to launch arbitrary desktop apps on arbitrary host
   files (for example `file:///etc/passwd` in a text editor) while HTML report
-  display still works.
+  display still works. Sandbox-originated and unclassified callers still need
+  user confirmation before the host opener runs; host-terminal calls do not.
 - Desktop notifications are deliberately *not* a method. They are harness
   effects (the `TerminalChrome` OSC 9 path above), so a turn or subagent
   completion reaching a user who has looked away needs no model cooperation and
@@ -4039,7 +4061,10 @@ cannot cover it.
   on the user's screen (for example a file or URL in their browser) is a Brokk
   capability rather than a shell command, `brokk ctl --list` lists every
   capability, and invented method names fail. It also states that `brokk ctl`
-  methods act on the host and remain reachable from the sandbox by design. This
+  methods act on the host, that routine `skill`/`compact`/job-inspection calls
+  work directly from the sandbox, and that host-privileged methods (browser,
+  subagent spawn, MCP list/describe/call) require user confirmation from the
+  sandbox and are refused if declined or no interactive user is available. This
   replaced a bare `brokk ctl --help` pointer, which gave no cue connecting a
   user-facing intent to a capability; measured over 86 recorded sessions that
   left `open_in_browser` reached in 4 and `notify` in 2, while the two

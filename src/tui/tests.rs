@@ -77,6 +77,7 @@ fn fixed_deps() -> TuiDeps {
         config_path: None,
         resume: false,
         control_plane: crate::ctl::ControlPlaneObserver::new(),
+        control_plane_approvals: None,
     }
 }
 
@@ -200,6 +201,7 @@ fn resumed_deps(session: &crate::session::Session, workspace: &std::path::Path) 
         config_path: None,
         resume: true,
         control_plane: crate::ctl::ControlPlaneObserver::new(),
+        control_plane_approvals: None,
     }
 }
 
@@ -278,6 +280,7 @@ fn app_with_fixture_skill() -> App {
         config_path: None,
         resume: false,
         control_plane: crate::ctl::ControlPlaneObserver::new(),
+        control_plane_approvals: None,
     })
 }
 
@@ -329,6 +332,7 @@ fn app_with_override_skill() -> App {
         config_path: None,
         resume: false,
         control_plane: crate::ctl::ControlPlaneObserver::new(),
+        control_plane_approvals: None,
     })
 }
 
@@ -11641,6 +11645,7 @@ async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refre
         config_path: Some(root.join("config.toml")),
         resume: false,
         control_plane: crate::ctl::ControlPlaneObserver::new(),
+        control_plane_approvals: None,
     });
     let provider = RequestRecordingProvider::new();
     let factory_provider = provider.clone();
@@ -12162,4 +12167,127 @@ impl Provider for StreamingProvider {
         cancel.cancelled().await;
         Ok(())
     }
+}
+
+#[test]
+fn control_plane_approval_modal_shows_context_and_approves_with_y() {
+    use crate::ctl::{ControlPlaneApprovalRequest, ControlPlaneDetail, Method, PeerOrigin};
+
+    let mut app = App::new(fixed_deps());
+    let session_id = app.tabs[0]
+        .transcript_snapshot()
+        .telemetry()
+        .session_id
+        .clone();
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    app.handle_control_plane_approval_request(ControlPlaneApprovalRequest {
+        session_id: session_id.clone(),
+        origin: PeerOrigin::Sandbox,
+        method: Method::McpCall,
+        detail: ControlPlaneDetail::McpCall {
+            server: "docs".to_string(),
+            tool: "search".to_string(),
+        },
+        reply: reply_tx,
+    });
+
+    assert!(app.input.approval.is_open());
+    let text = draw(&mut app, 120, 40);
+    for needle in [
+        "mcp_call",
+        "docs",
+        "search",
+        "main",
+        &session_id,
+        "approve",
+        "deny",
+    ] {
+        assert!(
+            text.contains(needle),
+            "approval modal missing {needle:?}: {text}"
+        );
+    }
+
+    // The approval modal owns input: a stray character must not reach the composer.
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert_eq!(
+        app.composer.text(),
+        "",
+        "approval modal must block composer input"
+    );
+
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(!app.input.approval.is_open());
+    assert!(matches!(reply_rx.try_recv(), Ok(true)));
+}
+
+#[test]
+fn control_plane_approval_modal_denies_with_escape_and_queues_requests() {
+    use crate::ctl::{ControlPlaneApprovalRequest, ControlPlaneDetail, Method, PeerOrigin};
+
+    let mut app = App::new(fixed_deps());
+    let session_id = app.tabs[0]
+        .transcript_snapshot()
+        .telemetry()
+        .session_id
+        .clone();
+    let (first_tx, mut first_rx) = oneshot::channel();
+    let (second_tx, mut second_rx) = oneshot::channel();
+    for (target, reply) in [
+        ("https://one.example", first_tx),
+        ("https://two.example", second_tx),
+    ] {
+        app.handle_control_plane_approval_request(ControlPlaneApprovalRequest {
+            session_id: session_id.clone(),
+            origin: PeerOrigin::Sandbox,
+            method: Method::OpenInBrowser,
+            detail: ControlPlaneDetail::OpenInBrowser {
+                target: target.to_string(),
+            },
+            reply,
+        });
+    }
+    let text = draw(&mut app, 120, 40);
+    assert!(text.contains("https://one.example"), "{text}");
+    assert!(text.contains("open_in_browser"), "{text}");
+
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(first_rx.try_recv(), Ok(false)));
+    assert!(
+        app.input.approval.is_open(),
+        "queued request remains pending"
+    );
+    let text = draw(&mut app, 120, 40);
+    assert!(text.contains("https://two.example"), "{text}");
+
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(matches!(second_rx.try_recv(), Ok(false)));
+    assert!(!app.input.approval.is_open());
+}
+
+#[test]
+fn control_plane_approval_drops_disconnected_requests() {
+    use crate::ctl::{ControlPlaneApprovalRequest, ControlPlaneDetail, Method, PeerOrigin};
+
+    let mut app = App::new(fixed_deps());
+    let session_id = app.tabs[0]
+        .transcript_snapshot()
+        .telemetry()
+        .session_id
+        .clone();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    drop(reply_rx);
+    app.handle_control_plane_approval_request(ControlPlaneApprovalRequest {
+        session_id,
+        origin: PeerOrigin::Sandbox,
+        method: Method::OpenInBrowser,
+        detail: ControlPlaneDetail::OpenInBrowser {
+            target: "https://gone.example".to_string(),
+        },
+        reply: reply_tx,
+    });
+    assert!(
+        !app.input.approval.is_open(),
+        "a disconnected caller must not leave a modal behind"
+    );
 }

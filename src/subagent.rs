@@ -203,6 +203,8 @@ pub struct SubagentManager {
     params: SubagentManagerParams,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     control_plane: crate::ctl::ControlPlaneObserver,
+    control_plane_approvals:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::ctl::ControlPlaneApprovalRequest>>,
 }
 
 impl SubagentManager {
@@ -212,12 +214,23 @@ impl SubagentManager {
             params,
             jobs: Mutex::new(HashMap::new()),
             control_plane: crate::ctl::ControlPlaneObserver::new(),
+            control_plane_approvals: None,
         }
     }
 
     /// Shares the session's control-plane observer with every subagent socket.
     pub fn with_control_plane(mut self, observer: crate::ctl::ControlPlaneObserver) -> Self {
         self.control_plane = observer;
+        self
+    }
+
+    /// Routes host-privileged control-plane confirmations from subagent
+    /// sockets to the shared TUI approval channel.
+    pub fn with_control_plane_approvals(
+        mut self,
+        approvals: tokio::sync::mpsc::UnboundedSender<crate::ctl::ControlPlaneApprovalRequest>,
+    ) -> Self {
+        self.control_plane_approvals = Some(approvals);
         self
     }
 
@@ -311,10 +324,17 @@ impl SubagentManager {
 
         let base_handler = (self.params.handler_factory)(&session);
         let depth_limited: Arc<dyn CtlHandler> = Arc::new(DepthLimited::new(base_handler));
-        let ctl = CtlServer::start_with_observer(
+        let gate = match &self.control_plane_approvals {
+            Some(approvals) => {
+                crate::ctl::ControlPlaneGate::new(approvals.clone(), session.id().to_string())
+            }
+            None => crate::ctl::ControlPlaneGate::headless(session.id().to_string()),
+        };
+        let ctl = CtlServer::start_with_observer_and_gate(
             session.socket_path(),
             depth_limited,
             self.control_plane.clone(),
+            gate,
         )
         .map_err(|error| CtlError::method(format!("cannot start subagent ctl: {error}")))?;
 

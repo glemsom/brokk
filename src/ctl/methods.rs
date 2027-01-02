@@ -26,6 +26,12 @@
 //! Every default method is a *method error* (`exit 1` at the CLI), never a
 //! silent success, so a model that calls a method the running build has not
 //! wired up gets actionable feedback.
+//!
+//! Host-privileged methods (`open_in_browser`, `subagent_spawn`, `mcp_call`,
+//! `mcp_list`, `mcp_describe`) require user confirmation when the caller is
+//! sandbox-originated or unclassified; see [`crate::ctl::approval`]. Routine
+//! in-sandbox methods (`skill`, `compact`, `subagent_wait`, `subagent_status`)
+//! remain ungated.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -378,16 +384,15 @@ pub fn method_documentation() -> Vec<(String, String)> {
     vec![
         (
             "open_in_browser <path|url>".to_string(),
-            "Open an http/https URL or an HTML file under the workspace, session, or temp directory in the user's browser.".to_string(),
+            "Open an http/https URL or an HTML file under the workspace, session, or temp directory in the user's browser. Host-privileged: sandbox callers need user confirmation.".to_string(),
         ),
         (
             "subagent --prompt <p> [--name <title>] | --wait <id> | --status <id>".to_string(),
-            "Spawn, wait for, or inspect a subagent job.".to_string(),
+            "Spawn, wait for, or inspect a subagent job. Spawning is host-privileged and needs user confirmation from the sandbox; wait/status stay ungated.".to_string(),
         ),
         (
             "skill [--force] <name>".to_string(),
-            "Print a resolved skill (already-active skills return a short note; --force re-renders)."
-                .to_string(),
+            "Print a resolved skill (already-active skills return a short note; --force re-renders).".to_string(),
         ),
         (
             "compact".to_string(),

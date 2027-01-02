@@ -46,6 +46,7 @@ fn deps() -> (TuiDeps, PathBuf) {
         config_path: Some(config_path.clone()),
         resume: false,
         control_plane: crate::ctl::ControlPlaneObserver::new(),
+        control_plane_approvals: None,
     };
     (deps, config_path)
 }

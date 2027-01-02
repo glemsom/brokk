@@ -16,6 +16,7 @@
 //! - [`render`] is a pure function of `&mut App` and a [`ratatui::Frame`], so
 //!   frame snapshots use `TestBackend` without a real terminal.
 
+pub mod approval;
 pub mod attachments;
 pub mod autocomplete;
 pub mod composer;
@@ -159,6 +160,11 @@ pub struct TuiDeps {
     pub resume: bool,
     /// Shared recorder of accepted control-plane callers for the trust rail.
     pub control_plane: crate::ctl::ControlPlaneObserver,
+    /// Optional bridge for confirmations of host-privileged control-plane
+    /// calls made by sandbox-originated peers. `None` in tests and headless
+    /// runs; such calls are then refused rather than auto-approved.
+    pub control_plane_approvals:
+        Option<mpsc::UnboundedReceiver<crate::ctl::ControlPlaneApprovalRequest>>,
 }
 
 /// Stable identity for one agent tab.
@@ -907,6 +913,7 @@ impl App {
     /// Removes expired status hints and advances the busy spinner.
     pub fn tick(&mut self) {
         self.spinner = self.spinner.wrapping_add(1);
+        self.input.approval.prune_closed();
         if let Some(status) = &self.status {
             if Instant::now() >= status.until {
                 self.status = None;
@@ -1159,6 +1166,26 @@ impl App {
                 let _ = request.reply.send(Err(message));
             }
         }
+    }
+
+    /// Queues a host-privileged control-plane request for user confirmation.
+    ///
+    /// The calling session is resolved to its tab name when one exists; the
+    /// session id is always shown even if the tab has already closed.
+    pub(crate) fn handle_control_plane_approval_request(
+        &mut self,
+        request: crate::ctl::ControlPlaneApprovalRequest,
+    ) {
+        if request.reply.is_closed() {
+            return;
+        }
+        let session_label = self
+            .tabs
+            .tab_for_session(&request.session_id)
+            .and_then(|id| self.tabs.tab(id))
+            .map(|tab| tab.transcript_snapshot().name.to_string())
+            .unwrap_or_else(|| "closed session".to_string());
+        self.input.approval.push(request, session_label);
     }
 
     /// Records a skill invocation on the tab that owns `session_id`.
@@ -2233,6 +2260,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         subagent_events: app.deps.subagent_events.take(),
         skill_invocations: app.deps.skill_invocations.take(),
         compact_requests: app.deps.compact_requests.take(),
+        control_plane_approvals: app.deps.control_plane_approvals.take(),
         mcp_catalog_updates: app.deps.mcp_catalog_updates.take(),
     };
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
@@ -2253,18 +2281,29 @@ type UiEvents = mpsc::UnboundedReceiver<(TabId, AgentEvent)>;
 type SubagentEvents = mpsc::UnboundedReceiver<SubagentUiEvent>;
 type SkillInvocations = mpsc::UnboundedReceiver<SkillInvocation>;
 type CompactRequests = mpsc::UnboundedReceiver<crate::ctl::CompactRequest>;
+type ControlPlaneApprovals = mpsc::UnboundedReceiver<crate::ctl::ControlPlaneApprovalRequest>;
 type McpCatalogUpdates = mpsc::UnboundedReceiver<String>;
 
 struct ExternalEvents {
     subagent_events: Option<SubagentEvents>,
     skill_invocations: Option<SkillInvocations>,
     compact_requests: Option<CompactRequests>,
+    control_plane_approvals: Option<ControlPlaneApprovals>,
     mcp_catalog_updates: Option<McpCatalogUpdates>,
 }
 
 async fn next_compact_request(
     rx: &mut Option<CompactRequests>,
 ) -> Option<crate::ctl::CompactRequest> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_control_plane_approval(
+    rx: &mut Option<ControlPlaneApprovals>,
+) -> Option<crate::ctl::ControlPlaneApprovalRequest> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -2398,6 +2437,11 @@ async fn event_loop(
             maybe = next_compact_request(&mut external.compact_requests) => {
                 if let Some(request) = maybe {
                     app.handle_compact_request(request, ui_tx);
+                }
+            }
+            maybe = next_control_plane_approval(&mut external.control_plane_approvals) => {
+                if let Some(request) = maybe {
+                    app.handle_control_plane_approval_request(request);
                 }
             }
             maybe = next_mcp_catalog_update(&mut external.mcp_catalog_updates) => {
@@ -2566,6 +2610,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         out.mission_card_rects = rects.cards;
         out.mission_close_rects = rects.close_rects;
     }
+    app.input.approval.render(frame, frame.area());
     // The composer owns the terminal cursor while it is the active input.
     // Overlays that consume keystrokes suppress it; the autocomplete popup does
     // not, because typing continues in the composer underneath it.

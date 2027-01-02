@@ -12,8 +12,12 @@
 //!   `/proc/<pid>/ns/user` compared with the server's own user namespace.
 //!   Caller-supplied environment, working directory, and request fields are
 //!   never consulted. Accepted callers are logged and recorded in the shared
-//!   [`ControlPlaneObserver`] for the trust rail; origin classification does
-//!   not alter method dispatch or results.
+//!   [`ControlPlaneObserver`] for the trust rail.
+//! - host-privileged methods (`open_in_browser`, `subagent_spawn`, and the MCP
+//!   bridge) require explicit user confirmation from sandbox-originated and
+//!   unclassified peers; with no interactive user they are refused. Host
+//!   callers and routine in-sandbox methods (`skill`, `compact`,
+//!   `subagent_wait`, `subagent_status`) are unchanged.
 //!
 //! The protocol is stateless: one newline-delimited JSON request and exactly one
 //! reply per connection. See [`super::proto`] for the envelope.
@@ -29,6 +33,7 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
+use crate::ctl::approval::{approval_detail, ControlPlaneGate};
 use crate::ctl::longpath::{bind_socket, socket_is_live};
 use crate::ctl::methods::{CtlError, CtlHandler, CtlResult};
 use crate::ctl::peer::{
@@ -89,10 +94,29 @@ impl CtlServer {
 
     /// Like [`Self::start`], but records accepted callers in `observer` so the
     /// trust rail and other in-session surfaces can report caller origin.
+    ///
+    /// This overload has no interactive confirmation bridge: non-host callers
+    /// asking for host-privileged methods are refused.
     pub fn start_with_observer(
         path: PathBuf,
         handler: Arc<dyn CtlHandler>,
         observer: ControlPlaneObserver,
+    ) -> Result<CtlServerHandle> {
+        Self::start_with_observer_and_gate(
+            path,
+            handler,
+            observer,
+            ControlPlaneGate::headless(String::new()),
+        )
+    }
+
+    /// Like [`Self::start_with_observer`], but routes host-privileged requests
+    /// from non-host peers through `gate` for user confirmation.
+    pub fn start_with_observer_and_gate(
+        path: PathBuf,
+        handler: Arc<dyn CtlHandler>,
+        observer: ControlPlaneObserver,
+        gate: ControlPlaneGate,
     ) -> Result<CtlServerHandle> {
         prepare_socket_path(&path)?;
 
@@ -122,7 +146,7 @@ impl CtlServer {
         let token = shutdown.clone();
         let task_path = path.clone();
         let join = tokio::spawn(async move {
-            run(listener, handler, token, task_path, observer).await;
+            run(listener, handler, token, task_path, observer, gate).await;
         });
 
         Ok(CtlServerHandle {
@@ -160,6 +184,7 @@ async fn run(
     shutdown: CancellationToken,
     path: PathBuf,
     observer: ControlPlaneObserver,
+    gate: ControlPlaneGate,
 ) {
     loop {
         tokio::select! {
@@ -168,8 +193,9 @@ async fn run(
                 Ok((stream, _addr)) => {
                     let handler = Arc::clone(&handler);
                     let observer = observer.clone();
+                    let gate = gate.clone();
                     tokio::spawn(async move {
-                        serve_connection(stream, handler, observer).await
+                        serve_connection(stream, handler, observer, gate).await
                     });
                 }
                 Err(source) => {
@@ -188,6 +214,7 @@ async fn serve_connection(
     stream: UnixStream,
     handler: Arc<dyn CtlHandler>,
     observer: ControlPlaneObserver,
+    gate: ControlPlaneGate,
 ) {
     let identity = match identify_peer(&stream, current_uid()) {
         PeerCheck::Accepted { identity } => identity,
@@ -215,7 +242,14 @@ async fn serve_connection(
     // Dropping the dispatch future when the peer disconnects cancels the
     // in-flight method; MCP call guards send `notifications/cancelled` on drop.
     let response = {
-        let dispatch = dispatch_line(&line, handler.as_ref(), &observer, observation);
+        let dispatch = dispatch_line(
+            &line,
+            handler.as_ref(),
+            &observer,
+            observation,
+            &identity,
+            &gate,
+        );
         tokio::pin!(dispatch);
         loop {
             tokio::select! {
@@ -266,6 +300,8 @@ async fn dispatch_line(
     handler: &dyn CtlHandler,
     observer: &ControlPlaneObserver,
     observation: ObservationId,
+    identity: &PeerIdentity,
+    gate: &ControlPlaneGate,
 ) -> Response {
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
@@ -281,10 +317,32 @@ async fn dispatch_line(
     match Method::parse(&request.method) {
         Some(method) => {
             observer.record_method(observation, method);
-            dispatch(method, &request.params, handler).await
+            dispatch_for_peer(method, &request.params, handler, identity, gate).await
         }
         None => Response::error(format!("unknown method: {}", request.method)),
     }
+}
+
+/// Dispatches one method for a specific peer, applying the sandbox
+/// confirmation gate before invoking the handler. Host peers and routine
+/// methods take the same path as [`dispatch`].
+pub async fn dispatch_for_peer(
+    method: Method,
+    params: &Value,
+    handler: &dyn CtlHandler,
+    identity: &PeerIdentity,
+    gate: &ControlPlaneGate,
+) -> Response {
+    if identity.origin != PeerOrigin::Host && method.requires_confirmation_from_sandbox() {
+        let detail = match approval_detail(method, params) {
+            Ok(detail) => detail,
+            Err(error) => return Response::error_with_kind(error.to_string(), error.kind()),
+        };
+        if let Err(error) = gate.authorize(identity, method, detail).await {
+            return Response::error_with_kind(error.to_string(), error.kind());
+        }
+    }
+    dispatch(method, params, handler).await
 }
 
 /// Dispatches one method call to the handler, mapping method errors into the
@@ -397,6 +455,10 @@ mod tests {
             Err(CtlError::method(
                 "compaction is not available in this context",
             ))
+        }
+
+        async fn skill(&self, name: String, _force: bool) -> CtlResult<Value> {
+            Ok(json!({ "skill": name }))
         }
     }
 
@@ -609,5 +671,273 @@ mod tests {
 
         assert!(!path.exists(), "socket file should be removed on shutdown");
         assert!(UnixStream::connect(&path).await.is_err());
+    }
+
+    fn sandbox_identity() -> PeerIdentity {
+        PeerIdentity {
+            origin: PeerOrigin::Sandbox,
+            pid: Some(7),
+            uid: current_uid(),
+        }
+    }
+
+    fn host_identity() -> PeerIdentity {
+        PeerIdentity {
+            origin: PeerOrigin::Host,
+            pid: Some(std::process::id()),
+            uid: current_uid(),
+        }
+    }
+
+    fn unknown_identity() -> PeerIdentity {
+        PeerIdentity {
+            origin: PeerOrigin::Unknown,
+            pid: None,
+            uid: current_uid(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_peer_host_privileged_call_is_refused_without_approval_bridge() {
+        use crate::ctl::approval::ControlPlaneGate;
+
+        let gate = ControlPlaneGate::headless("session-1");
+        let response = dispatch_for_peer(
+            Method::OpenInBrowser,
+            &json!({ "target": "https://example.com" }),
+            &MockCtl,
+            &sandbox_identity(),
+            &gate,
+        )
+        .await;
+
+        assert!(!response.ok);
+        assert_eq!(response.result, None);
+        let error = response.error.expect("refusal reason");
+        assert!(error.contains("sandbox-originated"), "{error}");
+        assert!(error.contains("open_in_browser"), "{error}");
+        assert!(error.contains("requires user confirmation"), "{error}");
+        assert!(error.contains("no interactive user"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn unknown_peer_host_privileged_call_fails_closed() {
+        use crate::ctl::approval::ControlPlaneGate;
+
+        let gate = ControlPlaneGate::headless("session-1");
+        let response = dispatch_for_peer(
+            Method::McpCall,
+            &json!({ "server": "docs", "tool": "search", "arguments": {} }),
+            &MockCtl,
+            &unknown_identity(),
+            &gate,
+        )
+        .await;
+
+        assert!(!response.ok);
+        let error = response.error.expect("refusal reason");
+        assert!(error.contains("unclassified"), "{error}");
+        assert!(error.contains("mcp_call"), "{error}");
+        assert!(error.contains("requires user confirmation"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn sandbox_peer_approved_call_runs_handler_with_confirmation_context() {
+        use crate::ctl::approval::{ControlPlaneDetail, ControlPlaneGate};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = ControlPlaneGate::new(tx, "session-42");
+        let responder = tokio::spawn(async move {
+            let request = rx.recv().await.expect("confirmation request");
+            assert_eq!(request.session_id, "session-42");
+            assert_eq!(request.method, Method::McpCall);
+            assert_eq!(
+                request.detail,
+                ControlPlaneDetail::McpCall {
+                    server: "docs".to_string(),
+                    tool: "search".to_string(),
+                }
+            );
+            request.reply.send(true).expect("approve request");
+        });
+
+        let response = dispatch_for_peer(
+            Method::McpCall,
+            &json!({ "server": "docs", "tool": "search", "arguments": {} }),
+            &MockCtl,
+            &sandbox_identity(),
+            &gate,
+        )
+        .await;
+
+        responder.await.unwrap();
+        assert!(!response.ok, "MockCtl leaves MCP unwired");
+        assert!(response
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("not available")));
+    }
+
+    #[tokio::test]
+    async fn sandbox_peer_denied_call_is_refused_with_reason() {
+        use crate::ctl::approval::ControlPlaneGate;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = ControlPlaneGate::new(tx, "session-42");
+        let responder = tokio::spawn(async move {
+            let request = rx.recv().await.expect("confirmation request");
+            request.reply.send(false).expect("deny request");
+        });
+
+        let response = dispatch_for_peer(
+            Method::OpenInBrowser,
+            &json!({ "target": "https://example.com" }),
+            &MockCtl,
+            &sandbox_identity(),
+            &gate,
+        )
+        .await;
+
+        responder.await.unwrap();
+        assert!(!response.ok);
+        let error = response.error.expect("denial reason");
+        assert!(error.contains("sandbox-originated"), "{error}");
+        assert!(error.contains("open_in_browser"), "{error}");
+        assert!(error.contains("denied by the user"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn host_peer_response_is_byte_identical_without_confirmation() {
+        use crate::ctl::approval::ControlPlaneGate;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = ControlPlaneGate::new(tx, "session-42");
+        let response = dispatch_for_peer(
+            Method::OpenInBrowser,
+            &json!({ "target": "https://example.com" }),
+            &MockCtl,
+            &host_identity(),
+            &gate,
+        )
+        .await;
+
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"v":1,"ok":true,"result":{"opened":"https://example.com"}}"#
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "host-originated callers must never prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_peer_routine_methods_stay_ungated() {
+        use crate::ctl::approval::ControlPlaneGate;
+
+        let gate = ControlPlaneGate::headless("session-1");
+        let response = dispatch_for_peer(
+            Method::Skill,
+            &json!({ "name": "deploy" }),
+            &MockCtl,
+            &sandbox_identity(),
+            &gate,
+        )
+        .await;
+
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.result, Some(json!({ "skill": "deploy" })));
+    }
+
+    #[tokio::test]
+    async fn malformed_gated_request_is_rejected_before_prompting() {
+        use crate::ctl::approval::ControlPlaneGate;
+
+        let gate = ControlPlaneGate::headless("session-1");
+        let response = dispatch_for_peer(
+            Method::OpenInBrowser,
+            &json!({}),
+            &MockCtl,
+            &sandbox_identity(),
+            &gate,
+        )
+        .await;
+
+        assert!(!response.ok);
+        let error = response.error.expect("parameter error");
+        assert!(error.contains("target"), "{error}");
+        assert!(!error.contains("requires user confirmation"), "{error}");
+    }
+
+    #[test]
+    fn approval_details_name_the_affected_server_tool_target_or_subagent() {
+        use crate::ctl::approval::ControlPlaneDetail;
+
+        assert_eq!(
+            approval_detail(
+                Method::McpCall,
+                &json!({ "server": "docs", "tool": "search", "arguments": {} }),
+            )
+            .unwrap(),
+            ControlPlaneDetail::McpCall {
+                server: "docs".to_string(),
+                tool: "search".to_string(),
+            }
+        );
+        assert_eq!(
+            approval_detail(Method::McpList, &json!({})).unwrap(),
+            ControlPlaneDetail::McpList { server: None }
+        );
+        assert_eq!(
+            approval_detail(Method::McpDescribe, &json!({ "server": "docs" })).unwrap(),
+            ControlPlaneDetail::McpDescribe {
+                server: "docs".to_string(),
+                tool: None,
+            }
+        );
+        assert_eq!(
+            approval_detail(
+                Method::OpenInBrowser,
+                &json!({ "target": "https://example.com" }),
+            )
+            .unwrap(),
+            ControlPlaneDetail::OpenInBrowser {
+                target: "https://example.com".to_string(),
+            }
+        );
+        assert_eq!(
+            approval_detail(
+                Method::SubagentSpawn,
+                &json!({ "prompt": "inspect\nsrc\u{7} lib", "name": " audit " }),
+            )
+            .unwrap(),
+            ControlPlaneDetail::SubagentSpawn {
+                name: Some("audit".to_string()),
+                prompt_preview: "inspect src lib".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn approval_details_strip_controls_and_bound_long_text() {
+        use crate::ctl::approval::{ControlPlaneDetail, MAX_DETAIL_CHARS};
+
+        let prompt = format!("line1\nline2\t{}", "x".repeat(1000));
+        let detail = approval_detail(
+            Method::SubagentSpawn,
+            &json!({ "prompt": prompt, "name": "a\u{1b}b" }),
+        )
+        .unwrap();
+        let ControlPlaneDetail::SubagentSpawn {
+            name,
+            prompt_preview,
+        } = detail
+        else {
+            panic!("wrong detail variant");
+        };
+        assert_eq!(name.as_deref(), Some("a b"));
+        assert!(!prompt_preview.chars().any(char::is_control));
+        assert!(prompt_preview.chars().count() <= MAX_DETAIL_CHARS);
+        assert!(prompt_preview.ends_with('…'), "{prompt_preview}");
     }
 }

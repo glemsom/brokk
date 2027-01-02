@@ -4,6 +4,7 @@
 //! documents how to extend the handler; no transport or CLI changes are
 //! needed to add a product method.
 
+pub mod approval;
 pub mod cli;
 pub mod client;
 pub mod compact;
@@ -14,6 +15,7 @@ pub mod proto;
 pub mod server;
 pub mod skill;
 
+pub use approval::{ControlPlaneApprovalRequest, ControlPlaneDetail, ControlPlaneGate};
 pub use cli::{CtlArgs, CtlMethod};
 pub use client::{call, render_result, ClientError};
 pub use compact::{CompactCtl, CompactRequest};

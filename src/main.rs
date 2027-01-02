@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use brokk::config::{Config, WireFormat};
 use brokk::ctl::{
-    cli, client, CompactCtl, CompactRequest, CtlArgs, CtlErrorKind, CtlHandler, CtlServer, HostCtl,
-    SkillCtl,
+    cli, client, CompactCtl, CompactRequest, ControlPlaneApprovalRequest, ControlPlaneGate,
+    CtlArgs, CtlErrorKind, CtlHandler, CtlServer, HostCtl, SkillCtl,
 };
 use brokk::instructions;
 use brokk::mcp::{McpArgs, McpCtl, McpManager};
@@ -834,6 +834,8 @@ fn run(cli: Cli) -> ExitCode {
     };
     let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<SkillInvocation>();
     let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel::<CompactRequest>();
+    let (approval_tx, approval_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ControlPlaneApprovalRequest>();
     let main_skill_tx = skill_tx.clone();
     let main_session_id = session.id().to_string();
     let main_ctl_session_id = main_session_id.clone();
@@ -922,7 +924,8 @@ fn run(cli: Cli) -> ExitCode {
             event_tx: Some(subagent_tx),
             session_root: None,
         })
-        .with_control_plane(control_plane.clone()),
+        .with_control_plane(control_plane.clone())
+        .with_control_plane_approvals(approval_tx.clone()),
     );
     let handler: Arc<dyn CtlHandler> = Arc::new(SubagentCtl::new(base, manager.clone()));
 
@@ -931,7 +934,12 @@ fn run(cli: Cli) -> ExitCode {
     // sandboxed bash where it is. Start it before the UI owns the terminal.
     let ctl = {
         let _guard = runtime.enter();
-        CtlServer::start_with_observer(socket_path, handler, control_plane.clone())
+        CtlServer::start_with_observer_and_gate(
+            socket_path,
+            handler,
+            control_plane.clone(),
+            ControlPlaneGate::new(approval_tx, session.id().to_string()),
+        )
     };
     let ctl = match ctl {
         Ok(ctl) => ctl,
@@ -962,6 +970,7 @@ fn run(cli: Cli) -> ExitCode {
         // transcript replay runs exactly when `--resume` was passed.
         resume: cli.resume.is_some(),
         control_plane,
+        control_plane_approvals: Some(approval_rx),
     };
 
     let ui_result = runtime.block_on(tui::run(deps));

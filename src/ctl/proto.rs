@@ -159,6 +159,25 @@ impl Method {
             Self::McpDescribe => "mcp_describe",
         }
     }
+
+    /// Whether a non-host caller needs explicit user confirmation for this
+    /// method.
+    ///
+    /// Host-privileged effects — launching the host browser, spending provider
+    /// budget on a subagent, and spawning/connecting host MCP servers or
+    /// calling their tools — are gated for sandbox-originated and unclassified
+    /// peers. Routine in-sandbox tooling (`skill`, `compact`, and reading an
+    /// existing subagent job) stays ungated.
+    pub fn requires_confirmation_from_sandbox(self) -> bool {
+        match self {
+            Self::OpenInBrowser
+            | Self::SubagentSpawn
+            | Self::McpCall
+            | Self::McpList
+            | Self::McpDescribe => true,
+            Self::SubagentWait | Self::SubagentStatus | Self::Skill | Self::Compact => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +239,39 @@ mod tests {
         assert_eq!(Method::parse("exec"), None);
         assert_eq!(Method::parse("OpenInBrowser"), None);
         assert_eq!(Method::parse(""), None);
+    }
+
+    #[test]
+    fn host_privileged_methods_require_sandbox_confirmation() {
+        for method in [
+            Method::OpenInBrowser,
+            Method::SubagentSpawn,
+            Method::McpCall,
+            Method::McpList,
+            Method::McpDescribe,
+        ] {
+            assert!(
+                method.requires_confirmation_from_sandbox(),
+                "{} must be gated for sandbox callers",
+                method.name()
+            );
+        }
+        for method in [
+            Method::SubagentWait,
+            Method::SubagentStatus,
+            Method::Skill,
+            Method::Compact,
+        ] {
+            assert!(
+                !method.requires_confirmation_from_sandbox(),
+                "routine {} must stay ungated",
+                method.name()
+            );
+        }
+        let classified = Method::ALL
+            .iter()
+            .filter(|method| method.requires_confirmation_from_sandbox())
+            .count();
+        assert_eq!(classified, 5, "classification must cover every method");
     }
 }

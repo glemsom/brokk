@@ -32,7 +32,11 @@ Exit codes:
   3  harness unreachable (missing/nonexistent BROKK_SOCK, transport failure)
   4  unknown server or tool (message on stderr points at list/describe)
 
-Commands may also be discovered with: brokk mcp --list";
+Commands may also be discovered with: brokk mcp --list
+
+Host-privileged methods: when called from inside the sandbox, list/describe/call
+require user confirmation in the TUI. From the host terminal they run without
+a prompt.";
 
 const EXIT_CODE_HELP: &str = MCP_HELP_BODY;
 
@@ -222,6 +226,7 @@ mod tests {
             "brokk mcp describe",
             "brokk mcp call",
             "4  unknown server or tool",
+            "require user confirmation",
         ] {
             assert!(EXIT_CODE_HELP.contains(needle), "missing {needle}");
             assert!(list_text().contains(needle), "missing {needle}");

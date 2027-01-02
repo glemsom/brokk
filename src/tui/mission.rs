@@ -650,6 +650,7 @@ mod tests {
             config_path: None,
             resume: false,
             control_plane: crate::ctl::ControlPlaneObserver::new(),
+            control_plane_approvals: None,
         }
     }
 

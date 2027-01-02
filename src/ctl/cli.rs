@@ -23,7 +23,11 @@ Exit codes:
   2  bad usage
   3  harness unreachable (missing/nonexistent BROKK_SOCK, transport failure)
 
-Methods may also be discovered with: brokk ctl --list";
+Methods may also be discovered with: brokk ctl --list
+
+Host-privileged methods (open_in_browser, subagent --prompt, and brokk mcp
+list/describe/call) require user confirmation when called from inside the
+sandbox; the host terminal is never prompted.";
 
 /// Arguments for `brokk ctl`.
 #[derive(Debug, Args)]
@@ -158,6 +162,9 @@ pub fn list_text() -> String {
         out.push_str(&format!("  brokk ctl {signature}\n      {description}\n"));
     }
     out.push_str("\nTransport: BROKK_SOCK, newline-delimited JSON (v=1).\n");
+    out.push_str(
+        "Host-privileged methods require user confirmation when called from the sandbox; the host terminal is never prompted.\n",
+    );
     out.push_str("Exit codes: 0 ok, 1 method error, 2 bad usage, 3 unreachable.\n");
     out
 }
@@ -318,6 +325,7 @@ mod tests {
             "skill",
             "compact",
             "Exit codes",
+            "require user confirmation when called from the sandbox",
         ] {
             assert!(text.contains(needle), "missing {needle}: {text}");
         }

@@ -436,6 +436,7 @@ impl SkillFixture {
             config_path: None,
             resume: false,
             control_plane: brokk::ctl::ControlPlaneObserver::new(),
+            control_plane_approvals: None,
         });
         let skill = app.resolve_skill("deploy").expect("deploy skill");
         let (tx, _rx) = mpsc::unbounded_channel();

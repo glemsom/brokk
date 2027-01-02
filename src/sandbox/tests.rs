@@ -3610,11 +3610,95 @@ impl crate::ctl::CtlHandler for SmokeCtl {
     async fn open_in_browser(&self, target: String) -> crate::ctl::CtlResult<serde_json::Value> {
         Ok(serde_json::json!({ "opened": target }))
     }
+
+    async fn skill(&self, name: String, _force: bool) -> crate::ctl::CtlResult<serde_json::Value> {
+        Ok(serde_json::json!({ "skill": name }))
+    }
+}
+
+async fn wait_for_sandbox_output(
+    child: tokio::process::Child,
+    timeout_error: &str,
+) -> std::process::Output {
+    match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
+        Err(_) => panic!("{timeout_error} timed out"),
+    }
+}
+
+async fn run_sandbox_script_with_decision(
+    sandbox: &Sandbox,
+    script: &str,
+    approvals: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ctl::ControlPlaneApprovalRequest>,
+    approve: bool,
+) -> (
+    std::process::Output,
+    Option<(String, crate::ctl::Method, crate::ctl::ControlPlaneDetail)>,
+) {
+    let child = sandbox
+        .command(script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sandboxed ctl client");
+    let mut wait = Box::pin(tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        child.wait_with_output(),
+    ));
+    let mut observed = None;
+    let result = loop {
+        tokio::select! {
+            result = &mut wait => break result,
+            request = approvals.recv() => {
+                let request = request.expect("approval channel closed");
+                observed = Some((request.session_id, request.method, request.detail));
+                let _ = request.reply.send(approve);
+            }
+        }
+    };
+    let output = match result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
+        Err(_) => panic!("control-plane approval smoke test timed out"),
+    };
+    (output, observed)
+}
+
+fn sandbox_ctl_python_script(request_method: &str, params: &str, extra: &str) -> String {
+    format!(
+        r#"cd /tmp 2>/dev/null || true
+export HOME=/tmp
+export BROKK_CTL_ORIGIN=host
+export BROKK_PEER_ORIGIN=host
+export BROKK_HOME=/tmp
+python3 - <<'PY'
+import json, os, socket
+def call(request):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(os.environ["BROKK_SOCK"])
+    s.sendall((json.dumps(request) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    return data.decode().strip()
+request = json.loads('''{extra}{{"v": 1, "method": "{request_method}", "params": {params}}}''')
+print(call(request))
+PY
+"#
+    )
 }
 
 #[tokio::test]
 async fn real_bwrap_control_plane_identifies_peer_origin() {
-    use crate::ctl::{client, ControlPlaneObserver, CtlServer, Method, PeerOrigin, Request};
+    use crate::ctl::{
+        client, ControlPlaneDetail, ControlPlaneGate, ControlPlaneObserver, CtlServer, Method,
+        PeerOrigin, Request,
+    };
     use crate::session::Session;
 
     let tmp = real_tempdir();
@@ -3627,9 +3711,15 @@ async fn real_bwrap_control_plane_identifies_peer_origin() {
     let socket_path = session.socket_path();
 
     let observer = ControlPlaneObserver::new();
-    let handle =
-        CtlServer::start_with_observer(socket_path.clone(), Arc::new(SmokeCtl), observer.clone())
-            .expect("start ctl server");
+    let (approval_tx, mut approval_rx) = tokio::sync::mpsc::unbounded_channel();
+    let gate = ControlPlaneGate::new(approval_tx, session.id().to_string());
+    let handle = CtlServer::start_with_observer_and_gate(
+        socket_path.clone(),
+        Arc::new(SmokeCtl),
+        observer.clone(),
+        gate,
+    )
+    .expect("start ctl server");
 
     let mut host = real_host(&home);
     host.insert(
@@ -3640,40 +3730,13 @@ async fn real_bwrap_control_plane_identifies_peer_origin() {
 
     // Deliberately change cwd and environment before connecting: origin must
     // come from the kernel's view of the peer, never from spoofable state.
-    let script = r#"cd /tmp 2>/dev/null || true
-export HOME=/tmp
-export BROKK_CTL_ORIGIN=host
-export BROKK_PEER_ORIGIN=host
-export BROKK_HOME=/tmp
-python3 - <<'PY'
-import json, os, socket
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(os.environ["BROKK_SOCK"])
-request = json.dumps({
-    "v": 1,
-    "method": "open_in_browser",
-    "params": {"target": "https://sandbox.example"},
-}).encode() + bytes([10])
-s.sendall(request)
-data = b""
-while not data.endswith(bytes([10])):
-    chunk = s.recv(4096)
-    if not chunk:
-        break
-    data += chunk
-print(data.decode().strip())
-PY
-"#;
-    let output = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        sandbox.command(script).output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
-        Err(_) => panic!("control-plane peer smoke test timed out"),
-    };
+    let script = sandbox_ctl_python_script(
+        "open_in_browser",
+        r#"{"target": "https://sandbox.example"}"#,
+        "",
+    );
+    let (output, observed) =
+        run_sandbox_script_with_decision(&sandbox, &script, &mut approval_rx, true).await;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() && userns_unavailable(&stderr) {
@@ -3690,6 +3753,15 @@ PY
     );
     assert!(stdout.contains(r#""ok":true"#), "{stdout}");
     assert!(stdout.contains("https://sandbox.example"), "{stdout}");
+    let (session_id, method, detail) = observed.expect("sandbox call requested confirmation");
+    assert_eq!(session_id, session.id().to_string());
+    assert_eq!(method, Method::OpenInBrowser);
+    assert_eq!(
+        detail,
+        ControlPlaneDetail::OpenInBrowser {
+            target: "https://sandbox.example".to_string()
+        }
+    );
 
     let posture = observer.snapshot();
     assert_eq!(posture.sandbox_calls, 1, "{posture:?}");
@@ -3713,6 +3785,10 @@ PY
         response.result,
         Some(serde_json::json!({ "opened": "https://host.example" }))
     );
+    assert!(
+        approval_rx.try_recv().is_err(),
+        "host-originated call must not prompt"
+    );
 
     let posture = observer.snapshot();
     assert_eq!(posture.host_calls, 1, "{posture:?}");
@@ -3721,6 +3797,184 @@ PY
     assert_eq!(last.origin, PeerOrigin::Host);
     assert_eq!(last.method, Some(Method::OpenInBrowser));
     assert_eq!(last.pid, Some(std::process::id()));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn real_bwrap_control_plane_refuses_gated_sandbox_calls_headless() {
+    use crate::ctl::{ControlPlaneObserver, CtlServer};
+    use crate::session::Session;
+
+    let tmp = real_tempdir();
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+    let layout = session.layout().clone();
+    let socket_path = session.socket_path();
+
+    let observer = ControlPlaneObserver::new();
+    let handle =
+        CtlServer::start_with_observer(socket_path.clone(), Arc::new(SmokeCtl), observer.clone())
+            .expect("start headless ctl server");
+
+    let mut host = real_host(&home);
+    host.insert(
+        OsString::from("BROKK_SOCK"),
+        socket_path.as_os_str().to_os_string(),
+    );
+    let sandbox = real_bwrap_sandbox(&workspace, &layout, &Config::default(), &host);
+
+    // Env, cwd, and request fields all claim host origin; the kernel's peer
+    // namespace evidence must still classify the caller as sandbox.
+    let script = r#"cd /tmp 2>/dev/null || true
+export HOME=/tmp
+export BROKK_CTL_ORIGIN=host
+export BROKK_PEER_ORIGIN=host
+python3 - <<'PY'
+import json, os, socket
+def call(request):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(os.environ["BROKK_SOCK"])
+    s.sendall((json.dumps(request) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    return data.decode().strip()
+for name, request in [
+    ("BROWSER", {"v": 1, "method": "open_in_browser", "params": {"target": "https://denied.example"}, "origin": "host", "peer_origin": "host"}),
+    ("MCP", {"v": 1, "method": "mcp_list", "params": {}}),
+    ("SKILL", {"v": 1, "method": "skill", "params": {"name": "deploy"}}),
+]:
+    print(name + "=" + call(request))
+PY
+"#;
+    let child = sandbox
+        .command(script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sandbox");
+    let output = wait_for_sandbox_output(child, "headless gate smoke test").await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!(
+            "skipping real bwrap control-plane headless gate test: user namespaces unavailable: {stderr}"
+        );
+        handle.shutdown().await.unwrap();
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "sandbox control-plane script failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    let line = |prefix: &str| {
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {stdout}"))
+    };
+    let browser = line("BROWSER=");
+    assert!(browser.contains(r#""ok":false"#), "{browser}");
+    assert!(browser.contains("sandbox-originated"), "{browser}");
+    assert!(browser.contains("open_in_browser"), "{browser}");
+    assert!(browser.contains("requires user confirmation"), "{browser}");
+    let mcp = line("MCP=");
+    assert!(mcp.contains(r#""ok":false"#), "{mcp}");
+    assert!(mcp.contains("mcp_list"), "{mcp}");
+    assert!(mcp.contains("requires user confirmation"), "{mcp}");
+    let skill = line("SKILL=");
+    assert!(skill.contains(r#""ok":true"#), "{skill}");
+    assert!(skill.contains(r#""skill":"deploy""#), "{skill}");
+    assert_eq!(observer.snapshot().sandbox_calls, 3);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn real_bwrap_control_plane_approval_allows_and_denies_sandbox_calls() {
+    use crate::ctl::{
+        ControlPlaneDetail, ControlPlaneGate, ControlPlaneObserver, CtlServer, Method,
+    };
+    use crate::session::Session;
+
+    let tmp = real_tempdir();
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+    let layout = session.layout().clone();
+    let socket_path = session.socket_path();
+
+    let observer = ControlPlaneObserver::new();
+    let (approval_tx, mut approval_rx) = tokio::sync::mpsc::unbounded_channel();
+    let gate = ControlPlaneGate::new(approval_tx, session.id().to_string());
+    let handle = CtlServer::start_with_observer_and_gate(
+        socket_path.clone(),
+        Arc::new(SmokeCtl),
+        observer.clone(),
+        gate,
+    )
+    .expect("start gated ctl server");
+
+    let mut host = real_host(&home);
+    host.insert(
+        OsString::from("BROKK_SOCK"),
+        socket_path.as_os_str().to_os_string(),
+    );
+    let sandbox = real_bwrap_sandbox(&workspace, &layout, &Config::default(), &host);
+
+    let script = sandbox_ctl_python_script(
+        "open_in_browser",
+        r#"{"target": "https://approved.example"}"#,
+        "",
+    );
+    let (output, observed) =
+        run_sandbox_script_with_decision(&sandbox, &script, &mut approval_rx, true).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!(
+            "skipping real bwrap control-plane approval test: user namespaces unavailable: {stderr}"
+        );
+        handle.shutdown().await.unwrap();
+        return;
+    }
+    assert!(stdout.contains(r#""ok":true"#), "{stdout}");
+    assert!(stdout.contains("https://approved.example"), "{stdout}");
+    let (_, method, detail) = observed.expect("approval requested");
+    assert_eq!(method, Method::OpenInBrowser);
+    assert_eq!(
+        detail,
+        ControlPlaneDetail::OpenInBrowser {
+            target: "https://approved.example".to_string()
+        }
+    );
+
+    let script = sandbox_ctl_python_script(
+        "open_in_browser",
+        r#"{"target": "https://denied.example"}"#,
+        "",
+    );
+    let (output, observed) =
+        run_sandbox_script_with_decision(&sandbox, &script, &mut approval_rx, false).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#""ok":false"#), "{stdout}");
+    assert!(stdout.contains("denied by the user"), "{stdout}");
+    assert!(!stdout.contains("opened"), "{stdout}");
+    assert_eq!(
+        observed.expect("approval requested").1,
+        Method::OpenInBrowser
+    );
 
     handle.shutdown().await.unwrap();
 }

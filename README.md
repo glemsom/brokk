@@ -242,7 +242,10 @@ too short; the face image yields the same way. The `MCP SERVERS` card appears
 only when at least one server is configured, and the `CONTROL PLANE` card
 appears once a caller has connected to the session's control socket, naming
 whether the latest caller is host- or sandbox-originated, its method, and the
-recorded caller counts.
+recorded caller counts. A sandbox-originated host-privileged request opens a
+modal confirmation with the calling session, method, and target/server/tool;
+it stays queued until you approve (`Enter`/`y`) or deny (`Esc`/`n`), and drops
+automatically if the caller disconnects.
 
 Provenance tags keep the rail compact: `[U]` marks user-configured or trusted
 content (for example `~/.config/brokk/AGENTS.md`, user skills, and user MCP
@@ -623,6 +626,18 @@ accepted caller as host- or sandbox-originated from kernel evidence
 namespace), not from environment or working directory; each accepted caller is
 logged with its origin and recorded for the trust rail.
 
+Host-privileged methods are gated for callers from inside the sandbox:
+`open_in_browser`, `subagent --prompt`, and the MCP bridge
+(`brokk mcp list/describe/call`) require confirmation in a TUI modal showing
+the calling session, method, and affected server/tool, target, or subagent
+before they run. Denying the prompt, running without an interactive UI, or
+closing the prompt refuses the call with exit 1 and an explanatory message;
+nothing is auto-approved. Routine in-sandbox methods (`skill`, `compact`,
+`subagent --wait`/`--status`) remain ungated, and calls from the host terminal
+are unchanged with no prompt. Origin is determined from kernel peer evidence
+only, so environment variables, working directory, or request fields cannot
+claim host origin.
+
 Methods:
 
 ```text
@@ -657,6 +672,8 @@ harness itself (turn/subagent completion and failure, gated by
 `brokk mcp` is the host-side bridge to configured MCP servers. Like `brokk ctl`
 it is stateless: it loads no config, creates no session or sandbox, and works
 inside Bubblewrap with only `BROKK_SOCK` pointing at the running session.
+Sandbox-originated calls to `list`, `describe`, and `call` are host-privileged
+and require user confirmation in the TUI; host-terminal calls run directly.
 
 ### Commands
 
