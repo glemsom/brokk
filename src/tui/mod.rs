@@ -157,6 +157,8 @@ pub struct TuiDeps {
     /// transcript of that session is replayed onto the main tab before the
     /// first draw.
     pub resume: bool,
+    /// Shared recorder of accepted control-plane callers for the trust rail.
+    pub control_plane: crate::ctl::ControlPlaneObserver,
 }
 
 /// Stable identity for one agent tab.
@@ -842,6 +844,7 @@ impl App {
                 .map(PathBuf::from)
                 .collect(),
             telemetry: snapshot.telemetry().clone(),
+            control_plane: self.deps.control_plane.snapshot(),
         }
     }
 

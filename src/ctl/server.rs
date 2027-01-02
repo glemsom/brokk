@@ -4,9 +4,16 @@
 //! bwrap already mounts writable, so sandboxed `bash` reaches it with no extra
 //! plumbing. Access control is layered:
 //!
-//! - the socket file is created `0600` (owner-only), and
+//! - the socket file is created `0600` (owner-only),
 //! - every accepted connection is checked with `SO_PEERCRED`: only the
-//!   process's effective uid is served; anything else is closed silently.
+//!   process's effective uid is served; anything else is closed silently, and
+//! - each accepted caller is classified as host- or sandbox-originated from
+//!   kernel evidence: the peer pid from `SO_PEERCRED` has its
+//!   `/proc/<pid>/ns/user` compared with the server's own user namespace.
+//!   Caller-supplied environment, working directory, and request fields are
+//!   never consulted. Accepted callers are logged and recorded in the shared
+//!   [`ControlPlaneObserver`] for the trust rail; origin classification does
+//!   not alter method dispatch or results.
 //!
 //! The protocol is stateless: one newline-delimited JSON request and exactly one
 //! reply per connection. See [`super::proto`] for the envelope.
@@ -24,6 +31,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ctl::longpath::{bind_socket, socket_is_live};
 use crate::ctl::methods::{CtlError, CtlHandler, CtlResult};
+use crate::ctl::peer::{
+    identify_peer, ControlPlaneObserver, ObservationId, PeerCheck, PeerIdentity, PeerOrigin,
+};
 use crate::ctl::proto::{Method, Request, Response, PROTOCOL_VERSION};
 use crate::error::{Error, Result};
 
@@ -74,6 +84,16 @@ impl CtlServer {
     /// A stale socket file at `path` is removed first; a *live* socket is
     /// reported as an error so two sessions cannot silently share a path.
     pub fn start(path: PathBuf, handler: Arc<dyn CtlHandler>) -> Result<CtlServerHandle> {
+        Self::start_with_observer(path, handler, ControlPlaneObserver::new())
+    }
+
+    /// Like [`Self::start`], but records accepted callers in `observer` so the
+    /// trust rail and other in-session surfaces can report caller origin.
+    pub fn start_with_observer(
+        path: PathBuf,
+        handler: Arc<dyn CtlHandler>,
+        observer: ControlPlaneObserver,
+    ) -> Result<CtlServerHandle> {
         prepare_socket_path(&path)?;
 
         let std_listener = bind_socket(&path).map_err(|source| {
@@ -102,7 +122,7 @@ impl CtlServer {
         let token = shutdown.clone();
         let task_path = path.clone();
         let join = tokio::spawn(async move {
-            run(listener, handler, token, task_path).await;
+            run(listener, handler, token, task_path, observer).await;
         });
 
         Ok(CtlServerHandle {
@@ -139,6 +159,7 @@ async fn run(
     handler: Arc<dyn CtlHandler>,
     shutdown: CancellationToken,
     path: PathBuf,
+    observer: ControlPlaneObserver,
 ) {
     loop {
         tokio::select! {
@@ -146,7 +167,10 @@ async fn run(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _addr)) => {
                     let handler = Arc::clone(&handler);
-                    tokio::spawn(async move { serve_connection(stream, handler).await });
+                    let observer = observer.clone();
+                    tokio::spawn(async move {
+                        serve_connection(stream, handler, observer).await
+                    });
                 }
                 Err(source) => {
                     tracing::warn!(%source, "ctl socket accept failed");
@@ -160,11 +184,20 @@ async fn run(
 }
 
 /// Serves exactly one request/response pair, after the same-uid check.
-async fn serve_connection(stream: UnixStream, handler: Arc<dyn CtlHandler>) {
-    if !peer_is_current_uid(&stream) {
-        tracing::warn!("rejected ctl connection from a different uid");
-        return;
-    }
+async fn serve_connection(
+    stream: UnixStream,
+    handler: Arc<dyn CtlHandler>,
+    observer: ControlPlaneObserver,
+) {
+    let identity = match identify_peer(&stream, current_uid()) {
+        PeerCheck::Accepted { identity } => identity,
+        PeerCheck::Rejected => {
+            tracing::warn!("rejected ctl connection from a different uid");
+            return;
+        }
+    };
+    let observation = observer.record_accepted(&identity);
+    log_accepted_caller(&identity);
 
     let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
     let line = match framed.next().await {
@@ -182,7 +215,7 @@ async fn serve_connection(stream: UnixStream, handler: Arc<dyn CtlHandler>) {
     // Dropping the dispatch future when the peer disconnects cancels the
     // in-flight method; MCP call guards send `notifications/cancelled` on drop.
     let response = {
-        let dispatch = dispatch_line(&line, handler.as_ref());
+        let dispatch = dispatch_line(&line, handler.as_ref(), &observer, observation);
         tokio::pin!(dispatch);
         loop {
             tokio::select! {
@@ -204,10 +237,20 @@ async fn serve_connection(stream: UnixStream, handler: Arc<dyn CtlHandler>) {
     }
 }
 
-fn peer_is_current_uid(stream: &UnixStream) -> bool {
-    match stream.peer_cred() {
-        Ok(cred) => cred.uid() == current_uid(),
-        Err(_) => false,
+fn log_accepted_caller(identity: &PeerIdentity) {
+    match identity.origin {
+        PeerOrigin::Unknown => tracing::warn!(
+            peer_origin = %identity.origin,
+            peer_pid = ?identity.pid,
+            peer_uid = identity.uid,
+            "accepted ctl caller with unclassified origin"
+        ),
+        _ => tracing::info!(
+            peer_origin = %identity.origin,
+            peer_pid = ?identity.pid,
+            peer_uid = identity.uid,
+            "accepted ctl caller"
+        ),
     }
 }
 
@@ -218,7 +261,12 @@ fn current_uid() -> u32 {
 
 /// Parses one line and turns it into a reply. Malformed JSON, a wrong version,
 /// and an unknown method are all method errors (CLI exit 1), never panics.
-async fn dispatch_line(line: &str, handler: &dyn CtlHandler) -> Response {
+async fn dispatch_line(
+    line: &str,
+    handler: &dyn CtlHandler,
+    observer: &ControlPlaneObserver,
+    observation: ObservationId,
+) -> Response {
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(source) => return Response::error(format!("malformed request: {source}")),
@@ -231,7 +279,10 @@ async fn dispatch_line(line: &str, handler: &dyn CtlHandler) -> Response {
     }
 
     match Method::parse(&request.method) {
-        Some(method) => dispatch(method, &request.params, handler).await,
+        Some(method) => {
+            observer.record_method(observation, method);
+            dispatch(method, &request.params, handler).await
+        }
         None => Response::error(format!("unknown method: {}", request.method)),
     }
 }
@@ -452,6 +503,67 @@ mod tests {
 
         assert!(!response.ok);
         assert!(response.error.unwrap().contains("target"));
+    }
+
+    #[tokio::test]
+    async fn accepted_host_caller_is_classified_and_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("brokk.sock");
+        let observer = ControlPlaneObserver::new();
+        let handle =
+            CtlServer::start_with_observer(path.clone(), Arc::new(MockCtl), observer.clone())
+                .expect("start observed ctl server");
+
+        let response = call(
+            &path,
+            "open_in_browser",
+            json!({ "target": "https://example.com" }),
+        )
+        .await;
+        assert!(response.ok);
+
+        let posture = observer.snapshot();
+        assert_eq!(posture.host_calls, 1);
+        assert_eq!(posture.sandbox_calls, 0);
+        assert_eq!(posture.unknown_calls, 0);
+        let last = posture.last.expect("accepted caller recorded");
+        assert_eq!(last.origin, PeerOrigin::Host);
+        assert_eq!(last.uid, current_uid());
+        assert_eq!(last.method, Some(Method::OpenInBrowser));
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_caller_log_records_origin_without_request_parameters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = crate::logging::LogWriter::open(tmp.path()).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(writer)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let path = tmp.path().join("brokk.sock");
+        let handle = CtlServer::start(path.clone(), Arc::new(MockCtl)).expect("start ctl server");
+        let response = call(
+            &path,
+            "open_in_browser",
+            json!({ "target": "https://example.com/?token=super-secret" }),
+        )
+        .await;
+        assert!(response.ok);
+        handle.shutdown().await.unwrap();
+        drop(_guard);
+
+        let text = std::fs::read_to_string(tmp.path().join(crate::logging::LOG_FILE)).unwrap();
+        assert!(text.contains("accepted ctl caller"), "{text}");
+        assert!(text.contains("peer_origin=host"), "{text}");
+        assert!(
+            !text.contains("super-secret"),
+            "request parameters must not be logged: {text}"
+        );
     }
 
     #[tokio::test]

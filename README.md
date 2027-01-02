@@ -239,7 +239,10 @@ The right-hand rail inspects the active tab: sandbox posture, telemetry,
 session and VCS provenance, loaded instructions, MCP servers, and active
 skills. Cards appear in reading order and drop from the bottom when the rail is
 too short; the face image yields the same way. The `MCP SERVERS` card appears
-only when at least one server is configured.
+only when at least one server is configured, and the `CONTROL PLANE` card
+appears once a caller has connected to the session's control socket, naming
+whether the latest caller is host- or sandbox-originated, its method, and the
+recorded caller counts.
 
 Provenance tags keep the rail compact: `[U]` marks user-configured or trusted
 content (for example `~/.config/brokk/AGENTS.md`, user skills, and user MCP
@@ -614,6 +617,11 @@ through environment/config instead.
 Inside a session, `BROKK_SOCK` points at the session's Unix socket. `brokk ctl`
 is a stateless client that loads no config and creates no sandbox, so it works
 inside Bubblewrap. Each connection handles one newline-delimited JSON request.
+The server accepts only peers with the same effective uid and classifies every
+accepted caller as host- or sandbox-originated from kernel evidence
+(`SO_PEERCRED` pid plus `/proc/<pid>/ns/user` compared with the server's user
+namespace), not from environment or working directory; each accepted caller is
+logged with its origin and recorded for the trust rail.
 
 Methods:
 

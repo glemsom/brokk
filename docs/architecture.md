@@ -86,7 +86,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
 | `src/tui/settings.rs` | settings overlay for non-secret configuration, including explicit workspace `.mcp.json` confirmation warning |
-| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, MCP servers, skills, face image |
+| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, control-plane caller posture, provenance, instructions, MCP servers, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/pixel.rs` | pixel-chrome choreography: capabilities, resolved pixel mode, chrome and inline controllers, and the per-frame plan/revalidate/flush ordering |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1968 |
@@ -2694,6 +2694,7 @@ pub struct TuiDeps {
     pub mcp_manager: Option<Arc<McpManager>>, // shared manager; settings save re-resolves it
     pub mcp_catalog_updates: Option<mpsc::UnboundedReceiver<String>>, // host list_changed refresh snapshots; None in tests
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
+    pub control_plane: ctl::ControlPlaneObserver, // shared accepted-caller recorder for the trust rail
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
@@ -2708,14 +2709,18 @@ guarded path idle-only, and replies once after applying that compaction's
 `Done`: `Ok(notice)` on success or a clean `Err(message)` for busy, failure,
 edit-won, or a tab closed/removed before completion. The main and each subagent
 socket share this request channel but tag their own session id, so a subagent's
-`brokk ctl compact` compacts only that subagent's tab.
+`brokk ctl compact` compacts only that subagent's tab. The same session-wide
+observer (`ctl::ControlPlaneObserver`, passed to the main server and each
+subagent server) records accepted callers from every control socket; the rail
+reads a snapshot each frame.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab
 from live sources: shared session facts come from `deps` (posture from
 `sandbox_posture`, SSH/keyring forwarding, SSH key-hiding bypass warning, and
 writable paths from the current sandbox, workspace and branch read from
-`deps.workspace`, and instructions from
-`deps.instructions.rail_lines()`), while the telemetry header's agent name and
+`deps.workspace`, instructions from `deps.instructions.rail_lines()`, and the
+latest control-plane caller posture from `deps.control_plane.snapshot()`),
+while the telemetry header's agent name and
 one cloned `TabTelemetry` value come from the active tab's
 `TabSessionSnapshot::telemetry()`. There is no mutable session-level `TrustInfo`
 cache to refresh; each frame derives one snapshot and reuses it for the rail,
@@ -3150,11 +3155,16 @@ face and text) with the elevated fill one step above the trust card, a
 `fill` gradient, a low-alpha border gradient in the section's semantic accent, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
-(`rail:posture`, `rail:ssh_warning`, `rail:telemetry`, `rail:provenance`,
-`rail:instructions`, `rail:mcp`, `rail:skills`). The `rail:ssh_warning` card is
-planned between posture and telemetry only when the live sandbox reports an
-SSH key-hiding bypass, sized to its wrapped warning text and dropped only when
-no room remains. The `rail:mcp` card is planned only when MCP
+(`rail:posture`, `rail:ssh_warning`, `rail:control`, `rail:telemetry`,
+`rail:provenance`, `rail:instructions`, `rail:mcp`, `rail:skills`). The
+`rail:ssh_warning` card is planned between posture and telemetry only when the
+live sandbox reports an SSH key-hiding bypass, sized to its wrapped warning
+text and dropped only when no room remains. The `rail:control` card is planned
+after the SSH warning and before telemetry only once a control-plane caller has
+been recorded; it shows the latest caller's `HOST`/`SANDBOX`/`UNKNOWN` origin,
+method, and recorded counts, with a neutral accent for host callers and the
+warning accent for sandbox or unclassified callers. The `rail:mcp` card is
+planned only when MCP
 servers are configured/active (after instructions, before skills), so an
 unconfigured session adds no empty card and existing empty-rail snapshots stay
 unchanged. The
@@ -3704,7 +3714,14 @@ cannot cover it.
   `{"v":1,"method":"...","params":{...}}`, reply
   `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
   The server accepts one request per connection and rejects connections from a
-  different uid. The private session directory is masked from the sandbox, with
+  different uid. Each accepted peer is classified as host- or
+  sandbox-originated from kernel evidence only: the `SO_PEERCRED` peer pid's
+  `/proc/<pid>/ns/user` is compared with the server's own user namespace, so
+  environment, working directory, and request fields cannot influence it.
+  Accepted callers are logged with their origin and recorded in the
+  session-wide `ControlPlaneObserver`; the trust rail's `CONTROL PLANE` card
+  (`rail:control`) reports the latest caller's origin, method, and counts. The
+  private session directory is masked from the sandbox, with
   only the socket exposed as a read-only file bind over a read-only parent
   mount, so sandboxed clients can connect but cannot unlink or replace it.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable;
