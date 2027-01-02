@@ -25,10 +25,13 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   sandbox). Enabled servers and compact tool signatures are delivered in the
   initial context message without inlining JSON schemas.
 - **Harness hardening**: host-owned session state writes refuse symlinks and
-  non-regular targets and create owner-only files; compaction summaries are
-  budgeted, escaped, and framed as untrusted derived context; the prompt states
-  explicit trust tiers; provider errors redact credentials; workspace `.mcp.json`
-  and SSH key-hiding bypasses surface explicit warnings.
+  non-regular targets and create owner-only files; untrusted text is escaped
+  through one shared marker-escaping primitive (with a structural edit-validator
+  assertion that system messages cannot carry a forged `[harness]` prefix), and
+  compaction summaries are budgeted, escaped, and framed as untrusted derived
+  context; the prompt states explicit trust tiers; provider errors redact
+  credentials; workspace `.mcp.json` and SSH key-hiding bypasses surface
+  explicit warnings.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
   `.agents/skills/<name>/SKILL.md`.
 
@@ -37,6 +40,8 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **User guide** — this README.
 - **Domain vocabulary** — [`GLOSSARY.md`](GLOSSARY.md).
 - **Implementation contract** — [`docs/architecture.md`](docs/architecture.md).
+- **Trust framing and untrusted-text escaping** —
+  [`docs/trust-framing.md`](docs/trust-framing.md).
 - **Architecture decisions** — [`docs/adr/`](docs/adr/).
 - **Manual terminal acceptance** — [`docs/kitty-smoke.md`](docs/kitty-smoke.md).
 - **Contributor workflow** — [`AGENTS.md`](AGENTS.md).
@@ -411,8 +416,12 @@ truncation and an explicit truncation/omission notice; every maintenance
 trigger uses the same budget. The single replacement summary message is a
 `[harness]` system message that explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions; summary
-text is escaped so forged `[harness]` markers, summary prefixes/suffixes, and
-message delimiters cannot pass through. Refusal-like summaries are rejected
+text is escaped through the shared untrusted-text primitive so forged
+`[harness]` markers, summary prefixes/suffixes, and message delimiters cannot
+pass through (marker table and escaped forms: [`docs/trust-framing.md`](docs/trust-framing.md)).
+The harness system-role check additionally rejects any system message carrying
+a raw `[harness]` marker after its leading prefix, as a named validator
+violation. Refusal-like summaries are rejected
 even when they contain Markdown headings. Active skill/capability contract
 messages from the summarized prefix are carried through structurally and
 verbatim using harness-owned working-context bookkeeping. Compaction output
