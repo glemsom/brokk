@@ -26,10 +26,10 @@ Exit codes:
 Methods may also be discovered with: brokk ctl --list
 
 Host-privileged methods act on the host. From inside the sandbox,
-open_in_browser and brokk mcp call require user confirmation when called from
-the sandbox; mcp list/describe and subagent --prompt are auto-approved by
-default (the approval settings can require confirmation for them too). The
-host terminal is never prompted.";
+open_in_browser and brokk mcp call require user confirmation by default;
+mcp list/describe and subagent --prompt are auto-approved by default. Each
+category can be toggled under [approval] or in the settings overlay. The host
+terminal is never prompted.";
 
 /// Arguments for `brokk ctl`.
 #[derive(Debug, Args)]
@@ -165,7 +165,7 @@ pub fn list_text() -> String {
     }
     out.push_str("\nTransport: BROKK_SOCK, newline-delimited JSON (v=1).\n");
     out.push_str(
-        "From the sandbox, open_in_browser and MCP calls require user confirmation when called from the sandbox; mcp list/describe and subagent --prompt are auto-approved by default (settings can require confirmation). The host terminal is never prompted.\n",
+        "From the sandbox, open_in_browser and MCP calls require user confirmation by default; mcp list/describe and subagent --prompt are auto-approved by default. Each can be toggled in the approval settings. The host terminal is never prompted.\n",
     );
     out.push_str("Exit codes: 0 ok, 1 method error, 2 bad usage, 3 unreachable.\n");
     out
@@ -327,7 +327,7 @@ mod tests {
             "skill",
             "compact",
             "Exit codes",
-            "require user confirmation when called from the sandbox",
+            "require user confirmation by default",
         ] {
             assert!(text.contains(needle), "missing {needle}: {text}");
         }

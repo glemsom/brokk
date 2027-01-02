@@ -70,8 +70,12 @@ pub enum Target {
     Notifications,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
+    /// Auto-approve sandbox `open_in_browser` requests.
+    AutoApproveOpenInBrowser,
     /// Auto-approve sandbox `mcp_list` / `mcp_describe` requests.
     AutoApproveMcpMetadata,
+    /// Auto-approve sandbox `mcp_call` requests.
+    AutoApproveMcpCall,
     /// Auto-approve sandbox `subagent_spawn` requests.
     AutoApproveSubagentSpawn,
     /// Master switch for all MCP servers.
@@ -187,7 +191,9 @@ impl SettingsPane {
             Target::InstructionsEnabled,
             Target::Notifications,
             Target::AutoClose,
+            Target::AutoApproveOpenInBrowser,
             Target::AutoApproveMcpMetadata,
+            Target::AutoApproveMcpCall,
             Target::AutoApproveSubagentSpawn,
             Target::McpEnabled,
             Target::McpWorkspaceServers,
@@ -346,9 +352,19 @@ impl SettingsPane {
                 self.config.subagent_auto_close = self.config.subagent_auto_close.next();
                 self.error = None;
             }
+            Target::AutoApproveOpenInBrowser => {
+                self.config.approval.auto_approve_open_in_browser =
+                    !self.config.approval.auto_approve_open_in_browser;
+                self.error = None;
+            }
             Target::AutoApproveMcpMetadata => {
                 self.config.approval.auto_approve_mcp_metadata =
                     !self.config.approval.auto_approve_mcp_metadata;
+                self.error = None;
+            }
+            Target::AutoApproveMcpCall => {
+                self.config.approval.auto_approve_mcp_call =
+                    !self.config.approval.auto_approve_mcp_call;
                 self.error = None;
             }
             Target::AutoApproveSubagentSpawn => {
@@ -392,7 +408,9 @@ impl SettingsPane {
             | Target::InstructionsEnabled
             | Target::Notifications
             | Target::AutoClose
+            | Target::AutoApproveOpenInBrowser
             | Target::AutoApproveMcpMetadata
+            | Target::AutoApproveMcpCall
             | Target::AutoApproveSubagentSpawn
             | Target::McpEnabled
             | Target::McpWorkspaceServers
@@ -1152,12 +1170,32 @@ impl SettingsPane {
         ));
         rows.push(header("Approval"));
         rows.push(field(
+            Target::AutoApproveOpenInBrowser,
+            "auto-approve browser",
+            if self.config.approval.auto_approve_open_in_browser {
+                "on · open_in_browser skips confirmation".to_string()
+            } else {
+                "off · sandbox open_in_browser asks".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
             Target::AutoApproveMcpMetadata,
-            "auto-approve mcp list",
+            "auto-approve MCP info",
             if self.config.approval.auto_approve_mcp_metadata {
                 "on · mcp list/describe skip confirmation".to_string()
             } else {
                 "off · confirm sandbox mcp list/describe".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
+            Target::AutoApproveMcpCall,
+            "auto-approve MCP calls",
+            if self.config.approval.auto_approve_mcp_call {
+                "on · mcp_call skips confirmation".to_string()
+            } else {
+                "off · sandbox mcp_call asks".to_string()
             },
             false,
         ));
@@ -1172,7 +1210,8 @@ impl SettingsPane {
             false,
         ));
         rows.push(note(
-            "browser open and MCP calls always ask from the sandbox".to_string(),
+            "applies to sandbox/unclassified callers; host terminal calls are never prompted"
+                .to_string(),
         ));
         rows.push(field(
             Target::McpEnabled,
@@ -1537,23 +1576,37 @@ mod tests {
     }
 
     #[test]
-    fn approval_auto_approve_toggles_default_on_and_save() {
+    fn approval_auto_approve_toggles_defaults_and_save() {
         let mut pane = SettingsPane::new(&Config::default());
+        assert!(!pane.config().approval.auto_approve_open_in_browser);
         assert!(pane.config().approval.auto_approve_mcp_metadata);
+        assert!(!pane.config().approval.auto_approve_mcp_call);
         assert!(pane.config().approval.auto_approve_subagent_spawn);
 
         let text = draw(&mut pane, 120, 40);
-        assert!(text.contains("auto-approve mcp list"), "{text}");
+        assert!(text.contains("auto-approve browser"), "{text}");
+        assert!(text.contains("sandbox open_in_browser asks"), "{text}");
+        assert!(text.contains("auto-approve MCP info"), "{text}");
         assert!(
             text.contains("mcp list/describe skip confirmation"),
             "{text}"
         );
+        assert!(text.contains("auto-approve MCP calls"), "{text}");
+        assert!(text.contains("sandbox mcp_call asks"), "{text}");
         assert!(text.contains("auto-approve subagents"), "{text}");
         assert!(text.contains("subagent spawn skips confirmation"), "{text}");
         assert!(
-            text.contains("browser open and MCP calls always ask"),
+            text.contains(
+                "applies to sandbox/unclassified callers; host terminal calls are never prompted"
+            ),
             "{text}"
         );
+
+        navigate_to(&mut pane, Target::AutoApproveOpenInBrowser);
+        pane.handle_key(plain(KeyCode::Right));
+        assert!(pane.config().approval.auto_approve_open_in_browser);
+        let on = draw(&mut pane, 120, 40);
+        assert!(on.contains("open_in_browser skips confirmation"), "{on}");
 
         navigate_to(&mut pane, Target::AutoApproveMcpMetadata);
         pane.handle_key(plain(KeyCode::Right));
@@ -1561,6 +1614,12 @@ mod tests {
         assert!(pane.config().approval.auto_approve_subagent_spawn);
         let off = draw(&mut pane, 120, 40);
         assert!(off.contains("confirm sandbox mcp list/describe"), "{off}");
+
+        navigate_to(&mut pane, Target::AutoApproveMcpCall);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.config().approval.auto_approve_mcp_call);
+        let on = draw(&mut pane, 120, 40);
+        assert!(on.contains("mcp_call skips confirmation"), "{on}");
 
         navigate_to(&mut pane, Target::AutoApproveSubagentSpawn);
         pane.handle_key(plain(KeyCode::Enter));
@@ -1572,7 +1631,9 @@ mod tests {
         let SettingsAction::Save(config) = action else {
             panic!("expected save, got {action:?}");
         };
+        assert!(config.approval.auto_approve_open_in_browser);
         assert!(!config.approval.auto_approve_mcp_metadata);
+        assert!(config.approval.auto_approve_mcp_call);
         assert!(!config.approval.auto_approve_subagent_spawn);
     }
 

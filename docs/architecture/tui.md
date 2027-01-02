@@ -78,9 +78,10 @@ effort, context window, session turn cap, the vision toggle, extra writable
 paths, sandbox env allowlist names (names only, never values; absent host
 variables are skipped, and the trust rail keeps showing writable paths only),
 SSH agent forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
-toggle, notifications, auto-approve toggles for sandbox `mcp_list`/`mcp_describe`
-and `subagent_spawn`, the MCP master toggle, `.mcp.json` workspace servers
-(inert while the MCP master toggle is off; the row says so), and subagent tab
+toggle, notifications, auto-approve toggles for sandbox `open_in_browser`,
+`mcp_list`/`mcp_describe`, `mcp_call`, and `subagent_spawn`, the MCP master
+toggle, `.mcp.json` workspace servers (inert while the MCP master toggle is
+off; the row says so), and subagent tab
 auto-close (`off`/`successful`/`all`). Enabling `.mcp.json` workspace servers
 from off requires explicit confirmation before saving: the pane replaces its
 rows with an `MCP WORKSPACE WARNING` saying repository-controlled

@@ -31,8 +31,8 @@ expression: text
                 │  notifications           enabled                                                     │                
                 │  auto-close tabs         off · keep finished subagent tabs                           │                
                 │── Approval ──                                                                        │                
-                │  auto-approve mcp list   on · mcp list/describe skip confirmation                    │                
-                │  auto-approve subagents  on · subagent spawn skips confirmation                      │                
+                │  auto-approve browser    off · sandbox open_in_browser asks                          │                
+                │  auto-approve MCP info   on · mcp list/describe skip confirmation                    │                
                 │↑/↓ move   Enter edit/toggle   Del remove row   Ctrl+S save   Esc cancel              │                
                 │  🔒  keys stay in env vars — never stored in config.toml                              │                
                 ╰──────────────────────────────────────────────────────────────────────────────────────╯

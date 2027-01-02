@@ -18,18 +18,19 @@
   private session directory is masked from the sandbox, with
   only the socket exposed as a read-only file bind over a read-only parent
   mount, so sandboxed clients can connect but cannot unlink or replace it.
-- Host-privileged methods are gated for non-host peers. `open_in_browser` and
-  `mcp_call` always require explicit user confirmation when the caller is
-  sandbox-originated or unclassified; `mcp_list`, `mcp_describe`, and
-  `subagent_spawn` do so only when their independent `ApprovalConfig` toggle is
-  off (both default on, evaluated live from the shared config in the gate). The
+- Host-privileged methods are gated for non-host peers. `open_in_browser`,
+  `mcp_call`, `mcp_list`, `mcp_describe`, and `subagent_spawn` require explicit
+  user confirmation when the caller is sandbox-originated or unclassified and
+  their independent `ApprovalConfig` toggle is off, evaluated live from the
+  shared config in the gate. `open_in_browser` and `mcp_call` default off;
+  `mcp_list`/`mcp_describe` and `subagent_spawn` default on. The
   TUI modal shows method, calling session name/id, and the affected
   server/tool, browser target, or subagent name/prompt preview, with the key
   hints pinned in the footer so wrapped detail cannot clip them; on tiny
   terminals the modal degrades to the viewport instead of becoming an invisible
   input owner. Denial, headless/unavailable UI, and prompt closure are method
-  errors (exit 1) that name the method and reason; gated calls are never
-  auto-approved. Routine in-sandbox methods (`skill`, `compact`,
+  errors (exit 1) that name the method and reason; a call whose approval toggle
+  is off is never auto-approved. Routine in-sandbox methods (`skill`, `compact`,
   `subagent_wait`, `subagent_status`) remain ungated. Host-originated callers
   take the unchanged path with no prompt and no response-shape changes. The TUI
   and the host-owned approval settings are the only approval sources; there is
@@ -357,11 +358,11 @@
   capability rather than a shell command, `brokk ctl --list` lists every
   capability, and invented method names fail. It also states that `brokk ctl`
   methods act on the host, that routine `skill`/`compact`/job-inspection calls
-  work directly from the sandbox, that MCP list/describe and subagent spawn are
-  auto-approved by default, and that browser and MCP calls require user
-  confirmation from the sandbox; any sandbox call is refused if the user
-  declines or no interactive user is available, and auto-approved methods can
-  require confirmation when their setting is off. This
+  work directly from the sandbox, and that browser, MCP, and subagent calls
+  require user confirmation unless auto-approved in the user's approval
+  settings (MCP metadata and subagent spawn default on; browser opens and MCP
+  calls default off); a gated sandbox call is refused if the user declines or
+  no interactive user is available. This
   replaced a bare `brokk ctl --help` pointer, which gave no cue connecting a
   user-facing intent to a capability; measured over 86 recorded sessions that
   left `open_in_browser` reached in 4 and `notify` in 2, while the two

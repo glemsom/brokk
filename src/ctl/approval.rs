@@ -144,9 +144,10 @@ impl ControlPlaneGate {
     fn auto_approved(&self, method: Method) -> bool {
         let approval = self.approval_config();
         match method {
+            Method::OpenInBrowser => approval.auto_approve_open_in_browser,
             Method::McpList | Method::McpDescribe => approval.auto_approve_mcp_metadata,
+            Method::McpCall => approval.auto_approve_mcp_call,
             Method::SubagentSpawn => approval.auto_approve_subagent_spawn,
-            Method::OpenInBrowser | Method::McpCall => false,
             Method::SubagentWait | Method::SubagentStatus | Method::Skill | Method::Compact => {
                 false
             }
@@ -452,10 +453,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_and_mcp_call_auto_approve_toggles_are_independent_and_live() {
+        let config = Arc::new(RwLock::new(Config::default()));
+        let gate = ControlPlaneGate::headless().with_config(config.clone());
+        let browser = || ControlPlaneDetail::OpenInBrowser {
+            target: "https://example.com".to_string(),
+        };
+
+        let error = gate
+            .authorize(&sandbox(), Method::OpenInBrowser, browser())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires user confirmation"));
+        let error = gate
+            .authorize(&sandbox(), Method::McpCall, detail())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires user confirmation"));
+
+        config
+            .write()
+            .unwrap()
+            .approval
+            .auto_approve_open_in_browser = true;
+        gate.authorize(&sandbox(), Method::OpenInBrowser, browser())
+            .await
+            .unwrap();
+        let error = gate
+            .authorize(&sandbox(), Method::McpCall, detail())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires user confirmation"));
+
+        config.write().unwrap().approval.auto_approve_mcp_call = true;
+        gate.authorize(&sandbox(), Method::McpCall, detail())
+            .await
+            .unwrap();
+
+        config
+            .write()
+            .unwrap()
+            .approval
+            .auto_approve_open_in_browser = false;
+        config.write().unwrap().approval.auto_approve_mcp_call = false;
+        assert!(gate
+            .authorize(&sandbox(), Method::OpenInBrowser, browser())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires user confirmation"));
+        assert!(gate
+            .authorize(&sandbox(), Method::McpCall, detail())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires user confirmation"));
+    }
+
+    #[tokio::test]
     async fn approval_settings_can_require_confirmation_again() {
         let config = Arc::new(RwLock::new(Config {
             approval: ApprovalConfig {
+                auto_approve_open_in_browser: false,
                 auto_approve_mcp_metadata: false,
+                auto_approve_mcp_call: false,
                 auto_approve_subagent_spawn: false,
             },
             ..Default::default()

@@ -35,8 +35,9 @@ Exit codes:
 Commands may also be discovered with: brokk mcp --list
 
 Host-privileged methods: from inside the sandbox, calls to `call` require user confirmation
-in the TUI; list and describe are auto-approved by default (the approval
-settings can require confirmation). From the host terminal they run without a prompt.";
+in the TUI by default; list and describe are auto-approved by default. All
+three categories can be toggled in the approval settings. From the host
+terminal they run without a prompt.";
 
 const EXIT_CODE_HELP: &str = MCP_HELP_BODY;
 

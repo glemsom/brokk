@@ -57,7 +57,9 @@ pub struct Config {
 }
 
 pub struct ApprovalConfig {
+    pub auto_approve_open_in_browser: bool, // default false; sandbox open_in_browser
     pub auto_approve_mcp_metadata: bool,    // default true; sandbox mcp_list/mcp_describe
+    pub auto_approve_mcp_call: bool,        // default false; sandbox mcp_call
     pub auto_approve_subagent_spawn: bool,  // default true; sandbox subagent_spawn
 }
 

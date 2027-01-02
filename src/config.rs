@@ -37,12 +37,17 @@ pub struct Config {
 
 /// Sandbox-originated control-plane methods that skip the confirmation modal.
 ///
-/// `open_in_browser` and `mcp_call` always prompt from the sandbox.
+/// Toggles are evaluated live by the control-plane gate; host-originated calls
+/// never prompt regardless of these settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApprovalConfig {
+    /// Auto-approve `open_in_browser` from the sandbox.
+    pub auto_approve_open_in_browser: bool,
     /// Auto-approve `mcp_list` and `mcp_describe` from the sandbox.
     pub auto_approve_mcp_metadata: bool,
+    /// Auto-approve `mcp_call` from the sandbox.
+    pub auto_approve_mcp_call: bool,
     /// Auto-approve `subagent_spawn` from the sandbox.
     pub auto_approve_subagent_spawn: bool,
 }
@@ -50,7 +55,9 @@ pub struct ApprovalConfig {
 impl Default for ApprovalConfig {
     fn default() -> Self {
         Self {
+            auto_approve_open_in_browser: false,
             auto_approve_mcp_metadata: true,
+            auto_approve_mcp_call: false,
             auto_approve_subagent_spawn: true,
         }
     }
@@ -967,7 +974,9 @@ mouse_capture = false
             instructions: InstructionsConfig { enabled: false },
             mcp: McpConfig::default(),
             approval: ApprovalConfig {
+                auto_approve_open_in_browser: true,
                 auto_approve_mcp_metadata: false,
+                auto_approve_mcp_call: true,
                 auto_approve_subagent_spawn: false,
             },
             subagent_auto_close: AutoCloseMode::All,
@@ -1016,16 +1025,20 @@ mouse_capture = false
     }
 
     #[test]
-    fn approval_auto_approve_defaults_on_and_round_trips() {
+    fn approval_auto_approve_defaults_and_round_trips() {
         let defaults = Config::default();
+        assert!(!defaults.approval.auto_approve_open_in_browser);
         assert!(defaults.approval.auto_approve_mcp_metadata);
+        assert!(!defaults.approval.auto_approve_mcp_call);
         assert!(defaults.approval.auto_approve_subagent_spawn);
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("approval.toml");
         let config = Config {
             approval: ApprovalConfig {
+                auto_approve_open_in_browser: true,
                 auto_approve_mcp_metadata: false,
+                auto_approve_mcp_call: true,
                 auto_approve_subagent_spawn: false,
             },
             ..Default::default()
@@ -1039,6 +1052,18 @@ mouse_capture = false
             Config::load_from(&path).unwrap().approval,
             ApprovalConfig::default()
         );
+
+        // Existing configs predating the browser/MCP-call toggles keep them off.
+        std::fs::write(
+            &path,
+            "[approval]\nauto_approve_mcp_metadata = true\nauto_approve_subagent_spawn = false\n",
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap().approval;
+        assert!(!loaded.auto_approve_open_in_browser);
+        assert!(loaded.auto_approve_mcp_metadata);
+        assert!(!loaded.auto_approve_mcp_call);
+        assert!(!loaded.auto_approve_subagent_spawn);
     }
 
     #[test]
