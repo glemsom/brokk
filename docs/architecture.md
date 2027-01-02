@@ -53,12 +53,13 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, vision-gate, provenance checks, and harness-owned replacement validation |
+| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, and raw harness-marker detection for validation |
+| `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, forged-harness-prefix, vision-gate, provenance checks, and harness-owned replacement validation |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/tool_record.rs` | per-call tool bookkeeping seam: announces a tool call (started event + transcript), allocates its capture sequence, and finishes it (transcript result, working-context append, finished event) exactly once, in one order |
 | `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, malformed tool-argument repair, retry disposition, and the `MaintenanceHost` adapter over runtime state; maintenance orchestration is delegated to `src/maintenance.rs` |
-| `src/compaction.rs` | pure compaction planner over harness-owned active-contract indices, task-focused summary contract, budgeted/prioritised summary input builder, escaped untrusted-context summary formatter, refusal/size validation |
+| `src/compaction.rs` | pure compaction planner over harness-owned active-contract indices, task-focused summary contract, budgeted/prioritised summary input builder, untrusted-context summary formatter (escaped through `src/untrusted.rs`), refusal/size validation |
 | `src/estimator.rs` | token estimates, provider-usage `TokenCalibration` factor (bounded/default-identity), calibrated context estimate, shared `ContextSize` measurement/savings, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/pricing.rs` | optional per-model token price table and cost estimate |
@@ -1262,18 +1263,27 @@ impl EditValidator {
 ```
 
 `validate_decoded` rejects decoded messages containing a `Role::System` message
-whose content does not start with the `[harness]` prefix or, when `vision` is
-false, any image attachments. `validate_provenance` requires the candidate
+whose content does not start with the `[harness]` prefix, rejects any
+system-role message whose content carries another raw `[harness]` marker
+(ASCII case-insensitive) after that leading prefix with the named
+`UntrustedAfterHarnessMarker` violation, and rejects image attachments when
+`vision` is false. The forged-prefix assertion is the structural enforcement of
+the trust ladder: only the escaping primitive in `src/untrusted.rs` (canonical
+marker table and escaped forms in `docs/trust-framing.md`) may place
+untrusted-derived text after a harness marker, and its escaped form
+(`\[harness\]`) remains accepted. `validate_provenance` requires the candidate
 user-message multiset to equal the prior one (no removals, rewrites, or
 additions), requires candidate system messages to be a sub-multiset of prior
 system messages (existing harness notes may be kept or dropped, not
 fabricated), and enforces symmetric tool-call/result pairing: both orphaned
 `Role::Tool` results and assistant tool calls without matching results are
 rejected, while paired assistant-tool pruning remains allowed. The `[harness]`
-prefix is a policy heuristic over decoded messages, not a security boundary.
-`validate_harness_replacement` is the harness-owned replacement path used by
-trim: it enforces decoded-message rules (every system message is
-`[harness]`-prefixed and vision gating), exact user-message coverage, and
+prefix is a structural policy over decoded messages rather than a cryptographic
+boundary; the prefix-integrity assertion keeps untrusted-derived text from
+forging it. `validate_harness_replacement` is the harness-owned replacement
+path used by trim: it enforces decoded-message rules (every system message is
+`[harness]`-prefixed with no forged second marker, plus vision gating), exact
+user-message coverage, and
 symmetric tool-call/result pairing, while allowing the harness to add or
 replace its own `[harness]` notes rather than requiring them to match an
 existing note. `validate_compaction_replacement` is the compaction-aware mode:
@@ -1561,9 +1571,9 @@ with "Bad owner or permissions". The fix is a shadow copy, not an env var:
 - At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
   `shadow-etc-ssh` under the private session directory as the user, then the
   copy is bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is
-  not bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
-  `*.pub` shadowed read-only over it (SSH key hiding below), so ssh works as if
-  the user were running it.
+  not bound as-is: it is covered by a tmpfs with regular non-symlinked
+  `config`, `known_hosts`, and `*.pub` files shadowed read-only over it (SSH
+  key hiding below), so ssh works as if the user were running it.
 - Only client-side config is copied; `ssh_host_*key` files are skipped
   (unreadable and unused by a client). Symlinks are materialized as regular
   files — ssh `lstat`s config files and rejects ones it does not own, and the
@@ -1590,8 +1600,12 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - The non-secret files ssh needs are shadowed read-only over the tmpfs, using
   the same private session-directory shadow area and construction-time copy as
   `shadow-etc-ssh`: `~/.ssh/config`, `~/.ssh/known_hosts`, and `*.pub` public
-  keys. Public keys are kept deliberately: they are public by definition and
-  needed for commit signing.
+  keys. Only genuine regular files are copied: entry safety is decided with
+  `lstat` and the copy opens the source with `O_NOFOLLOW`, so symlinked and
+  other non-regular entries are skipped even when named like a safe SSH file.
+  (This differs from `/etc/ssh`, where symlinks are deliberately materialized.)
+  Public keys are kept deliberately: they are public by definition and needed
+  for commit signing.
 - The rationale is the division of labor with SSH-agent forwarding: the agent
   provides authentication as a signing oracle that never exposes key bytes.
   With hiding on, an injected or prompt-compromised agent can still USE the
@@ -1599,8 +1613,9 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - Creating keys (`ssh-keygen`) must happen outside the sandbox.
 - `sandbox.hide_ssh_keys = false` restores the old behavior — `~/.ssh` bound
   as before, private keys readable — as an escape hatch. Hiding also steps
-  aside when a configured writable path covers `~/.ssh` (a writable bind there
-  would hand the keys back) or when the host `HOME` is missing, relative, or
+  aside when a configured writable path covers `~/.ssh` or lies inside it (a
+  covering bind shadows the tmpfs; a bind inside it lands over the tmpfs and
+  re-exposes the keys), or when the host `HOME` is missing, relative, or
   otherwise unusable, so there is no path a tmpfs could cover.
 - A bypass of requested hiding is reported as an `SshKeyHidingWarning`
   (`WritablePath(path)` or `UnusableHome`): sandbox construction logs
@@ -2141,7 +2156,10 @@ with visible truncation/omission markers; every trigger uses this budget.
 The summary replaces only the summarizable prefix with one marked `[harness]`
 system message whose wrapper explicitly labels the model-generated body as
 untrusted derived context for continuity only and not instructions, escapes
-`[harness]` markers/prefix/suffix/message delimiters inside the body, carries
+the reserved marker set (`[harness]`, summary prefix/suffix, message
+delimiters) inside the body through the shared line-preserving
+`src/untrusted.rs` primitive (canonical table and escaped forms in
+`docs/trust-framing.md`), carries
 every bookmarked active skill/capability contract message from the summarized
 prefix verbatim and structurally, and keeps the recent verbatim tail derived
 from the configured window (15% clamped to 8K–32K tokens, bounded to leave a
@@ -2205,7 +2223,8 @@ stop notice remains the backstop. `src/compaction.rs` owns the pure planner
 (`plan_compaction`, taking harness-owned active-contract indices and the
 calibration), budgeted summary-input serializer (`summary_input`),
 untrusted-context summary formatter helpers (`format_summary_message`,
-`format_compacted_history`, marker escaping, `SUMMARY_UNTRUSTED_NOTICE`),
+`format_compacted_history`, `SUMMARY_UNTRUSTED_NOTICE`, marker escaping
+delegated to `src/untrusted.rs`),
 summary validation (`validate_summary`, including refusal detection independent
 of Markdown headings), and replacement-size validation
 (`validate_replacement_size`). Cuts never split a tool call from its result,
@@ -4333,8 +4352,11 @@ busy glow.
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
   `/tmp` while ordinary writable order stays workspace/extras then `/tmp`),
-  and SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
-  unusable `HOME`.
+  SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
+  descendants (checked in both directions) or unusable `HOME`, with the trust
+  rail's live warning agreeing with the sandbox's hiding posture, and refusal
+  of symlinked or non-regular entries in the `~/.ssh` shadow (both shadow
+  contents and a real-sandbox read probe).
 - hardened host state writes (`tests/state_writes.rs` plus working-context,
   session, bash, attachment, and MCP tests): owner-only `0600` creation, no
   temp artifacts, symlink and non-regular target refusal without touching
