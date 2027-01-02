@@ -66,7 +66,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/failure.rs` | pure failed-round recovery rule table (overflow compaction, tool-call repair, bounded backoff) consumed by the turn loop; async recovery actions are driven by `src/turn.rs` through `src/maintenance.rs` |
 | `src/prompt.rs`, `templates/` | versioned system prompt template, single-pass sanitising renderer, trust-tier contract, initial-context renderer |
 | `templates/builtin-skills/` | embedded `SKILL.md` capability contracts (non-overwritable) |
-| `src/skills.rs` | skill loader, frontmatter, catalog, trust-labelled activation payload, delivery-kind bookkeeping, embedded builtin skills |
+| `src/skills.rs` | skill loader frozen at session start with explicit refresh, frontmatter, catalog, trust-labelled activation payload, delivery-kind bookkeeping, embedded builtin skills |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, advisory/untrusted provenance rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
@@ -81,7 +81,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/replay.rs` | resume transcript replay: persisted transcript events converted to agent events and applied to the main tab before the first draw, with a resume notice and a 200-event cap |
 | `src/tui/theme.rs` | fixed brand palette and style constructors shared by every surface |
 | `src/tui/palette.rs` | `Ctrl+K` command palette |
-| `src/tui/skill_picker.rs` | composer `/` skill picker |
+| `src/tui/skill_picker.rs` | composer `/` skill picker over the frozen catalog, with the explicit refresh built-in row |
 | `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
 | `src/tui/settings.rs` | settings overlay for non-secret configuration, including explicit workspace `.mcp.json` confirmation warning |
@@ -1945,7 +1945,8 @@ explicit workspace/sandbox/profile changes; skill and MCP catalog changes never
 rewrite the stable system prompt or the initial context message. Each runtime
 tracks both catalogs delivered in its initial context and the latest observed
 values via `set_skill_catalog` and `set_mcp_catalog` (both called by the TUI at
-each new turn/compaction boundary and after rescans or host refreshes). Empty
+each new turn/compaction boundary and after explicit skill refreshes or host
+MCP refreshes). Empty
 or whitespace-only MCP catalogs normalize to the explicit none-enabled render,
 matching `initial_context`. At the next turn boundary, before the new user
 prompt, the runtime appends an independent compact `Role::System` harness note
@@ -2610,7 +2611,7 @@ pub struct TuiDeps {
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
     pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
-    pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
+    pub skills: Arc<RwLock<SkillLoader>>,  // frozen at startup; explicit refresh rescans; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub mcp_catalog: String,               // rendered MCP catalog snapshot; blank = explicit none-enabled note
     pub mcp_manager: Option<Arc<McpManager>>, // shared manager; settings save re-resolves it
@@ -2826,7 +2827,7 @@ impl InputOwner {
     pub fn open_settings(&mut self, config: &Config);
     pub fn open_palette(&mut self);
     pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize);
-    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader);
+    pub fn open_skill_picker(&mut self, loader: &SkillLoader);
     pub fn open_zoom(&mut self, attachment: Attachment);
     pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command>;
     pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command>;
@@ -3682,7 +3683,7 @@ cannot cover it.
   system prompt/sandbox taken at spawn time, so later main-agent settings
   changes do not leak into running or follow-up subagent turns. `SubagentManagerParams.skills` shares the TUI's live `SkillLoader`:
   each spawn reads the current catalog for its initial context, while existing
-  subagent runtimes in TUI tabs receive the rescan catalog through
+  subagent runtimes in TUI tabs receive the explicitly refreshed catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
   boundary. Likewise, live main and subagent runtimes receive MCP catalog
   refreshes through `set_mcp_catalog`; each spawn also reads the shared MCP
@@ -3990,7 +3991,7 @@ cannot cover it.
   catalog updated:` note appended at turn boundaries without rewriting the
   system prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
   parallel `[harness] MCP catalog updated:` note with the same
-  normalization/empty-state rules. A catalog rescan updates
+  normalization/empty-state rules. An explicit skill refresh updates
   every live runtime's (main and subagent) pending skills catalog via
   `set_skill_catalog`; host MCP refreshes update every live runtime via
   `set_mcp_catalog`. Neither rewrites or pushes the system prompt; new turns
@@ -3999,7 +4000,15 @@ cannot cover it.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
-  the log file) and skip; rescan when `/` opens.
+  the log file) and skip. The catalog is scanned once at session start and
+  frozen for the life of the session, so opening `/` never rescans and a skill
+  file written mid-session cannot enter the catalog or become activatable until
+  the user explicitly refreshes. Refresh is discoverable as `/refresh-skills`
+  (main-tab slash command), the `refresh-skills` built-in row in the `/`
+  picker, and `Refresh skills` in the Ctrl+K palette; it rescans both roots,
+  broadcasts the updated catalog to live runtimes, and leaves active-contract
+  bookkeeping (session activation identities and working-context bookmarks)
+  untouched.
 - Builtin skills (`SkillSource::Builtin`) are `mcp`, `subagents`, and `web-fetch`
   — the capability contracts the model cannot discover on its own. They are
   embedded with `include_str!` from `templates/builtin-skills/<name>/SKILL.md`
@@ -4311,7 +4320,9 @@ busy glow.
   reporting without persisting.
 - provider adapters against fixture SSE events.
 - prompt renderer snapshots and hostile dynamic-value tests.
-- skill loader (collision, malformed, rescan, trust labels, activation kind).
+- skill loader (collision, malformed, explicit refresh, frozen picker catalog,
+  mid-session skill exclusion, active-contract survival, trust labels,
+  activation kind).
 - TUI frames via `ratatui::backend::TestBackend` + insta.
 - Tab closing through every surface: `Ctrl+W`, the palette, mission-control
   `x`/`Delete`, card close affordances, and close-all-finished; running-tab

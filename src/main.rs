@@ -795,9 +795,10 @@ fn run(cli: Cli) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // Load skills once at startup; the TUI rescans the same loader when the
-    // composer's `/` picker opens. `[skills] enabled = false` keeps the catalog
-    // empty and makes `brokk ctl skill` report unknown names.
+    // Load skills once at startup; the shared loader stays frozen for the
+    // session until the user explicitly refreshes skills. `[skills] enabled =
+    // false` keeps the catalog empty and makes `brokk ctl skill` report unknown
+    // names.
     let mut skill_loader = SkillLoader::new(&workspace);
     skill_loader.set_enabled(config.skills.enabled);
     let skills = Arc::new(RwLock::new(skill_loader));

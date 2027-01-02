@@ -267,7 +267,8 @@ model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
 | `Alt+Left` / `Alt+Right` | Move keyboard focus across transcript controls (links, copy, expand/collapse, images) |
 | `Ctrl+V` | Request an image from the terminal clipboard (Kitty `OSC 5522`) |
 | `Ctrl+X` | Remove the most recently attached image |
-| `/` (empty composer, main tab) | Open the skill picker |
+| `/` (empty composer, main tab) | Open the skill picker (frozen catalog) |
+| `/refresh-skills` (main tab) | Rescan skill files and broadcast the updated catalog |
 | `@` | File/folder autocomplete in the composer |
 
 Mouse wheel scrolls the active transcript even while an overlay is open.
@@ -294,9 +295,15 @@ verbatim with hard newlines, including landing-page and padding rows.
   Enter runs it from either.
 - **Skills** live in `~/.agents/skills/<name>/SKILL.md` (user) and
   `<workspace>/.agents/skills/<name>/SKILL.md` (workspace). Workspace skills
-  shadow same-named user skills. Open `/` to rescan and pick one; the first
-  activation inserts the canonical skill payload as its own context message,
-  and later activations return a short already-active note unless
+  shadow same-named user skills. The catalog is scanned once at session start
+  and stays frozen: opening `/` does not rescan, so a skill file written during
+  the session does not enter the catalog or become activatable until you
+  explicitly refresh skills with `/refresh-skills`, the `/` picker's
+  `refresh-skills` built-in row, or the Ctrl+K `Refresh skills` command. Refresh
+  rescans both roots, updates live runtimes at their next turn boundary, and
+  keeps active skill contracts and their already-active bookkeeping intact. The
+  first activation inserts the canonical skill payload as its own context
+  message, and later activations return a short already-active note unless
   `brokk ctl skill --force <name>` is used. The embedded builtin capability
   contracts (`mcp`, `subagents`, `web-fetch`) are model-only: they carry
   `user-invocable: false`, stay out of the `/` picker, and `/mcp` (or a

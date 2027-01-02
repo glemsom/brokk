@@ -117,8 +117,10 @@ Harness-owned indices in the working context marking skill/capability contract
 messages injected by slash activation. The bookkeeping is persisted in
 `context.contracts.json` with verified message content so programmatic resume
 and last-good recovery preserve active contracts; compaction and trim preserve
-these marked messages structurally and verbatim. Text that merely resembles a
-`<brokk-skill>` wrapper is never treated as a contract.
+these marked messages structurally and verbatim, and an explicit skill-catalog
+refresh leaves both the bookmarks and the session's active activation identities
+intact. Text that merely resembles a `<brokk-skill>` wrapper is never treated as
+a contract.
 
 ## Working context
 
