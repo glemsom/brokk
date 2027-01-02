@@ -45,8 +45,30 @@ fn deps() -> (TuiDeps, PathBuf) {
         mcp_catalog_updates: None,
         config_path: Some(config_path.clone()),
         resume: false,
+        control_plane: crate::ctl::ControlPlaneObserver::new(),
     };
     (deps, config_path)
+}
+
+#[test]
+fn active_trust_surfaces_latest_control_plane_caller() {
+    let (mut deps, _config_path) = deps();
+    let observer = crate::ctl::ControlPlaneObserver::new();
+    observer.record_accepted(&crate::ctl::PeerIdentity {
+        origin: crate::ctl::PeerOrigin::Sandbox,
+        pid: Some(4242),
+        uid: 1000,
+    });
+    deps.control_plane = observer;
+    let app = App::new(deps);
+
+    let last = app
+        .active_trust()
+        .control_plane
+        .last
+        .expect("control-plane caller is visible on the trust rail");
+    assert_eq!(last.origin, crate::ctl::PeerOrigin::Sandbox);
+    assert_eq!(last.pid, Some(4242));
 }
 
 #[test]

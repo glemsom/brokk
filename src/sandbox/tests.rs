@@ -3295,6 +3295,128 @@ async fn real_bwrap_session_layout_containment() {
     );
 }
 
+struct SmokeCtl;
+
+#[async_trait::async_trait]
+impl crate::ctl::CtlHandler for SmokeCtl {
+    async fn open_in_browser(&self, target: String) -> crate::ctl::CtlResult<serde_json::Value> {
+        Ok(serde_json::json!({ "opened": target }))
+    }
+}
+
+#[tokio::test]
+async fn real_bwrap_control_plane_identifies_peer_origin() {
+    use crate::ctl::{client, ControlPlaneObserver, CtlServer, Method, PeerOrigin, Request};
+    use crate::session::Session;
+
+    let tmp = real_tempdir();
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+    let layout = session.layout().clone();
+    let socket_path = session.socket_path();
+
+    let observer = ControlPlaneObserver::new();
+    let handle =
+        CtlServer::start_with_observer(socket_path.clone(), Arc::new(SmokeCtl), observer.clone())
+            .expect("start ctl server");
+
+    let mut host = real_host(&home);
+    host.insert(
+        OsString::from("BROKK_SOCK"),
+        socket_path.as_os_str().to_os_string(),
+    );
+    let sandbox = real_bwrap_sandbox(&workspace, &layout, &Config::default(), &host);
+
+    // Deliberately change cwd and environment before connecting: origin must
+    // come from the kernel's view of the peer, never from spoofable state.
+    let script = r#"cd /tmp 2>/dev/null || true
+export HOME=/tmp
+export BROKK_CTL_ORIGIN=host
+export BROKK_PEER_ORIGIN=host
+export BROKK_HOME=/tmp
+python3 - <<'PY'
+import json, os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(os.environ["BROKK_SOCK"])
+request = json.dumps({
+    "v": 1,
+    "method": "open_in_browser",
+    "params": {"target": "https://sandbox.example"},
+}).encode() + bytes([10])
+s.sendall(request)
+data = b""
+while not data.endswith(bytes([10])):
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+print(data.decode().strip())
+PY
+"#;
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sandbox.command(script).output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
+        Err(_) => panic!("control-plane peer smoke test timed out"),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!(
+            "skipping real bwrap control-plane peer test: user namespaces unavailable: {stderr}"
+        );
+        handle.shutdown().await.unwrap();
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "sandbox control-plane call failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(stdout.contains(r#""ok":true"#), "{stdout}");
+    assert!(stdout.contains("https://sandbox.example"), "{stdout}");
+
+    let posture = observer.snapshot();
+    assert_eq!(posture.sandbox_calls, 1, "{posture:?}");
+    assert_eq!(posture.host_calls, 0, "{posture:?}");
+    let last = posture.last.expect("sandbox caller recorded");
+    assert_eq!(last.origin, PeerOrigin::Sandbox);
+    assert_eq!(last.method, Some(Method::OpenInBrowser));
+
+    // The same method from the host still works and is classified as host.
+    let response = client::call(
+        &socket_path,
+        &Request::new(
+            "open_in_browser",
+            serde_json::json!({ "target": "https://host.example" }),
+        ),
+    )
+    .await
+    .expect("host ctl call");
+    assert!(response.ok);
+    assert_eq!(
+        response.result,
+        Some(serde_json::json!({ "opened": "https://host.example" }))
+    );
+
+    let posture = observer.snapshot();
+    assert_eq!(posture.host_calls, 1, "{posture:?}");
+    assert_eq!(posture.sandbox_calls, 1, "{posture:?}");
+    let last = posture.last.expect("host caller recorded");
+    assert_eq!(last.origin, PeerOrigin::Host);
+    assert_eq!(last.method, Some(Method::OpenInBrowser));
+    assert_eq!(last.pid, Some(std::process::id()));
+
+    handle.shutdown().await.unwrap();
+}
+
 #[test]
 fn sandbox_writable_mounts_are_only_workspace_scratch_and_extras() {
     use crate::session::Session;
