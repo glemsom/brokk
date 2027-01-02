@@ -147,7 +147,9 @@ maintenance inside this zone.
 ## Context maintenance
 
 Harness-owned upkeep of a runtime's working context: a deterministic trim of
-old failed tool calls and oversized tool results into bounded stubs/excerpts,
+old failed tool calls and oversized tool results into bounded stubs/excerpts
+(tool name, command/argument summary, classification, and error line in each
+failed-tool stub are escaped through the shared untrusted-text primitive),
 followed by guarded task-focused compaction when needed, with notices and
 append-only audit events. Compaction summary input is budgeted by token
 priority, and its replacement is escaped through the shared untrusted-text
