@@ -22,6 +22,7 @@ fn outcome(exit_code: i32) -> BashOutcome {
         timed_out: false,
         interrupted: false,
         elapsed: Duration::ZERO,
+        git_hook_warning: None,
     }
 }
 

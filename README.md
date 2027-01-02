@@ -243,7 +243,12 @@ content (`AGENTS.md`/`CLAUDE.md`, workspace skills, and workspace `.mcp.json`
 servers) in the warning amber accent. Workspace content is untrusted
 repository input. When SSH key hiding is requested but bypassed (a writable
 path covers `~/.ssh`, or host `HOME` is unusable), an `SSH KEY WARNING` card
-appears directly below the posture card. CLI listings, JSON output, and the
+appears directly below the posture card. If a sandboxed command changes the
+repository's git hook machinery — planting or modifying hook files, or
+repointing `core.hooksPath` (including at a directory outside the repository)
+— a `GIT HOOK WARNING` card appears in the same area, and the change is also
+recorded as an in-session notice. Detection is advisory: it does not block
+ordinary workspace writes or host hook editing. CLI listings, JSON output, and the
 model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
 
 ### Keyboard shortcuts
@@ -518,9 +523,18 @@ one of those XDG directories to `sandbox.extra_writable_paths` — for example
 variable pointing at the host path. The unsafe posture does not redirect XDG
 variables; it inherits the host XDG environment unchanged.
 
-### SSH agent
+### Workspace git hooks
 
-`bash` commands do not reach your SSH agent unless you opt in:
+The workspace is writable, including `.git`, so Brokk checks hook machinery
+around every sandboxed command. If a command plants or modifies a hook in the
+repository's hooks directory, or changes `core.hooksPath` (including pointing
+it at a directory outside the repository), Brokk records a warning, reports it
+in-session, and shows a `GIT HOOK WARNING` card in the trust rail. Writes are
+not blocked: legitimate host hook editing and normal repository tooling keep
+working, and the warning tells you to review hooks before running git outside
+the sandbox.
+
+### SSH agent
 
 - Set `sandbox.forward_ssh_agent = true` or launch with `--ssh-agent`.
 - Or set `sandbox.ssh_agent_socket` to a dedicated agent socket; this enables

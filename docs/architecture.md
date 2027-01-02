@@ -46,9 +46,10 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`), active-contract (`context.contracts.json`), and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, trim/compaction state transitions/file effects, and the sealed maintenance-pass lifecycle inherited from the smart-zone plan through transaction settlement, outcome/backoff persistence, failure audit, and provider-rejection revert, with no per-call session or codec arguments |
 | `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, growth/savings/outcome arithmetic, persisted maintenance state, and pass-trigger/outcome classification with credential-redacted failure reasons; no IO or runtime orchestration |
 | `src/maintenance.rs` | single orchestration interface for context-maintenance passes across automatic, manual, and last-resort triggers: passes the policy/trigger/system into the working-context pass lifecycle, drives trim-then-compact, performs the isolated compaction summary call, accounts and emits compaction usage, emits settled notices, and shapes the classified `PassReport` |
-| `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning; argv and the child `Command` are projections of it |
+| `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning, and shared git-hook warning state; argv and the child `Command` are projections of it |
+| `src/git_hooks.rs` | before/after snapshots of workspace git hook machinery (`core.hooksPath`, local config includes, default and configured hook directories) and the warning diff used by `bash`/turn/trust rail |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
-| `src/bash.rs` | `bash` tool schema, execution, and owner-only no-follow output capture |
+| `src/bash.rs` | `bash` tool schema, execution, owner-only no-follow output capture, and git-hook change detection around each command |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth, shared provider-error snippet formatting and credential redaction |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
@@ -1570,6 +1571,36 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   directory.
 - The unsafe posture is unaffected: no binds, host environment inherited.
 
+### Workspace git hook protection
+
+The workspace is writable by design, including `.git`. A sandboxed command
+could otherwise plant an executable hook or repoint `core.hooksPath` at a
+directory outside the repository, and that code would run on the next
+host-side git operation outside the sandbox. Brokk uses detection rather than
+blocking writes: it never changes mounts for this and does not interfere with
+legitimate host hook editing or repository tooling.
+
+- Around every `bash` call, `src/git_hooks.rs` snapshots the workspace
+  repository's hook machinery: the resolved git directory (including `.git`
+  files/`gitdir:` links and linked-worktree `commondir`), the effective local
+  `core.hooksPath` from `config`/`config.worktree` (following local
+  `include.path` entries), the default `hooks/` directory, and any directory
+  named by `core.hooksPath`. Hook entries record type, executable bit, size,
+  and content fingerprint; `.sample` files are ignored because git never
+  executes them.
+- A change to either the hooks directory contents or `core.hooksPath` yields a
+  `GitHookWarning` detailing the affected path(s)/config value. The snapshot is
+  taken before and after each command, so host edits between commands are not
+  attributed to the agent.
+- Detection covers both planting/modifying hook code in the repository and
+  repointing `core.hooksPath` at an external directory (or planting a hook
+  there). It is deliberately advisory: the host files are not blocked, and
+  ordinary workspace writes and host hook edits are unaffected.
+- The warning is stored on the live `Sandbox` (shared across clones/subagents),
+  returned on `BashOutcome::git_hook_warning`, logged with `tracing::warn!`,
+  recorded as a session transcript notice plus `AgentEvent::Notice` by the turn
+  engine, and rendered on the trust rail as `GIT HOOK WARNING`.
+
 ### Keyring forwarding (opt-in)
 
 - `sandbox.forward_keyring` (default `false`) opts into exposing the host
@@ -1627,9 +1658,10 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   `keyring_bus_address`, or the other construction-baked sandbox fields change,
   so an obsolete proxy is shut down once no clone still holds it.
 - Trust rail and settings: the trust rail's `TrustInfo` is derived from live
-  sources on every read. `keyring_forwarding`, `ssh_forwarding`, and
-  `ssh_key_warning` come from the live sandbox (`forwards_keyring()`,
-  `forwards_ssh_agent()`, `ssh_key_hiding_warning()`) and `writable_paths` from
+  sources on every read. `keyring_forwarding`, `ssh_forwarding`,
+  `ssh_key_warning`, and `git_hook_warning` come from the live sandbox
+  (`forwards_keyring()`, `forwards_ssh_agent()`,
+  `ssh_key_hiding_warning()`, `git_hook_warning()`) and `writable_paths` from
   `sandbox.writable().all()`, so after a settings save rebuilds the sandbox
   the rail cannot disagree with the mounts, warnings, or writable paths. The
   posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
@@ -1678,6 +1710,7 @@ pub struct BashOutcome {
     pub timed_out: bool,          // killed at its timeout; exit_code is Some(124)
     pub interrupted: bool,        // killed by Esc; exit_code is Some(124)
     pub elapsed: Duration,        // wall-clock spawn-to-status/capture duration
+    pub git_hook_warning: Option<GitHookWarning>, // hook machinery changed during this call
 }
 
 pub async fn execute(
@@ -2730,7 +2763,9 @@ The TUI owns:
   provenance tags in the same healthy/warning accents.
   When SSH key hiding is requested but bypassed, a warning-accent
   `SSH KEY WARNING` card appears between posture and telemetry with the
-  warning text and drops only when the rail has no room. Posture, writable
+  warning text and drops only when the rail has no room. A warning-accent
+  `GIT HOOK WARNING` card appears in the same place when a sandboxed command
+  changed workspace hook machinery or `core.hooksPath`. Posture, writable
   paths, project instructions, and MCP servers stay session-wide. Wide rails
   place the two gauges side by side; short rails fall back to inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
@@ -3072,11 +3107,12 @@ face and text) with the elevated fill one step above the trust card, a
 `fill` gradient, a low-alpha border gradient in the section's semantic accent, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
-(`rail:posture`, `rail:ssh_warning`, `rail:telemetry`, `rail:provenance`,
-`rail:instructions`, `rail:mcp`, `rail:skills`). The `rail:ssh_warning` card is
-planned between posture and telemetry only when the live sandbox reports an
-SSH key-hiding bypass, sized to its wrapped warning text and dropped only when
-no room remains. The `rail:mcp` card is planned only when MCP
+(`rail:posture`, `rail:ssh_warning`, `rail:git_hook_warning`, `rail:telemetry`,
+`rail:provenance`, `rail:instructions`, `rail:mcp`, `rail:skills`). The
+`rail:ssh_warning` and `rail:git_hook_warning` cards are planned between
+posture and telemetry only when the live sandbox reports an SSH key-hiding
+bypass or hook-machinery change respectively, sized to their wrapped warning
+text and dropped only when no room remains. The `rail:mcp` card is planned only when MCP
 servers are configured/active (after instructions, before skills), so an
 unconfigured session adds no empty card and existing empty-rail snapshots stay
 unchanged. The
@@ -4266,7 +4302,10 @@ busy glow.
   refusal containment, timeout and client-kill cancellation, SSE
   `tools/list_changed` delivery, server-request decline, and HTTP config
   validation naming the offending server.
-- bash execution/output capture (inline boundary, pointer, 64 MiB cap).
+- bash execution/output capture (inline boundary, pointer, 64 MiB cap), and
+  git-hook detection for planted hooks and external `core.hooksPath`
+  repointing, including real bwrap smoke where user namespaces are available
+  and non-warning checks for ordinary writes and host hook edits.
 - sandbox argv and real bwrap runs where available, including session-layout
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under

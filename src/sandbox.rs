@@ -26,13 +26,14 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::process::Command;
 
 use crate::config::{Config, SandboxConfig};
 use crate::dbus_proxy::{validate_host_bus_address, DbusProxy, DbusProxyHandle};
 use crate::error::{Error, Result};
+use crate::git_hooks::GitHookWarning;
 use crate::session::SessionLayout;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -353,6 +354,10 @@ pub struct Sandbox {
     ssh_dir: Option<PathBuf>,
     /// Why requested SSH key hiding did not apply, when it was bypassed.
     ssh_key_warning: Option<SshKeyHidingWarning>,
+    /// Latest hook-machinery change observed during a sandboxed command.
+    /// Shared across clones so subagents and the live trust rail see the same
+    /// warning.
+    git_hook_warning: Arc<Mutex<Option<GitHookWarning>>>,
     /// Host files re-bound read-only over the tmpfs, in emitted order.
     ssh_shadow_files: Vec<PathBuf>,
     /// Running D-Bus proxy shared by clones for the sandbox's lifetime.
@@ -584,6 +589,7 @@ impl Sandbox {
             ssh_config_shadow,
             ssh_dir,
             ssh_key_warning,
+            git_hook_warning: Arc::new(Mutex::new(None)),
             ssh_shadow_files,
         })
     }
@@ -705,6 +711,23 @@ impl Sandbox {
     /// applied, was disabled, or does not apply to the posture.
     pub fn ssh_key_hiding_warning(&self) -> Option<&SshKeyHidingWarning> {
         self.ssh_key_warning.as_ref()
+    }
+
+    /// Records a hook-machinery change detected after a sandboxed command.
+    pub(crate) fn record_git_hook_warning(&self, warning: GitHookWarning) {
+        let mut guard = self
+            .git_hook_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(warning);
+    }
+
+    /// The most recent hook-machinery change detected for this sandbox.
+    pub fn git_hook_warning(&self) -> Option<GitHookWarning> {
+        self.git_hook_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Whether the sandbox shares the host network.
