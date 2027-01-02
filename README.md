@@ -28,8 +28,9 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   non-regular targets and create owner-only files; untrusted text, including
   every tool-derived field of failed-tool trim stubs, is escaped through one
   shared marker-escaping primitive (with a structural edit-validator
-  assertion that system messages cannot carry a forged `[harness]` prefix),
-  inline bash tool output is wrapped in an unclosable untrusted-data frame
+  assertion that system messages cannot carry a forged reserved marker after
+  their `[harness]` prefix, including in mid-session catalog notes), inline
+  bash tool output is wrapped in an unclosable untrusted-data frame
   (covering fetched pages, MCP results, and subagent answers), and compaction
   summaries are budgeted, escaped, and framed as untrusted derived
   context; the prompt states explicit trust tiers; provider errors redact
@@ -450,8 +451,10 @@ untrusted-data frame markers cannot pass through (marker table and escaped
 forms: [`docs/trust-framing.md`](docs/trust-framing.md)); framed tool results
 in the recent verbatim tail are kept unchanged.
 The harness system-role check additionally rejects any system message carrying
-a raw `[harness]` marker after its leading prefix, as a named validator
-violation. Refusal-like summaries are rejected
+a raw reserved marker (including `[harness]`, untrusted-data frame markers, the
+untrusted notice, the summary sentinel, and line-leading `--- message `) after
+its leading prefix, as a named validator violation; only a canonical compaction
+summary's trailing frame terminator is exempt. Refusal-like summaries are rejected
 even when they contain Markdown headings. Active skill/capability contract
 messages from the summarized prefix are carried through structurally and
 verbatim using harness-owned working-context bookkeeping. Compaction output
@@ -561,12 +564,15 @@ variables; it inherits the host XDG environment unchanged.
 
 The workspace is writable, including `.git`, so Brokk checks hook machinery
 around every sandboxed command. If a command plants or modifies a hook in the
-repository's hooks directory, or changes `core.hooksPath` (including pointing
-it at a directory outside the repository), Brokk records a warning, reports it
-in-session, and shows a `GIT HOOK WARNING` card in the trust rail. Writes are
-not blocked: legitimate host hook editing and normal repository tooling keep
-working, and the warning tells you to review hooks before running git outside
-the sandbox.
+effective hooks directory, or changes effective `core.hooksPath` — including
+local, worktree, global, or system config, config includes, or pointing it at a
+directory outside the repository — Brokk records a warning, reports it
+in-session, and shows a `GIT HOOK WARNING` card in the trust rail. The warning
+state is shared across the main agent, subagents, and sandbox rebuilds, so a
+hook planted by a subagent still reaches the main trust rail. Config is parsed
+as text only; no untrusted config or hook is executed. Writes are not blocked:
+legitimate host hook editing and normal repository tooling keep working, and
+the warning tells you to review hooks before running git outside the sandbox.
 
 ### Resource limits
 
@@ -575,7 +581,8 @@ setup path before exec:
 
 - at most 4,096 processes (`RLIMIT_NPROC`),
 - at most 256 MiB per written file (`RLIMIT_FSIZE`),
-- no core dumps (`RLIMIT_CORE`), and
+- no core dumps (`RLIMIT_CORE`, so a crash cannot spill memory into the
+  writable workspace), and
 - at most 512 MiB total in the session scratch directory — the host directory
   behind the sandbox's shared `/tmp` (enforced by the host while the command
   runs and checked again after it exits, independent of the per-command
@@ -583,12 +590,15 @@ setup path before exec:
 
 The limits are documented in the `bash` tool description and shown in the
 command status line when they bite. A file-size limit kill is reported as
-`file size limit exceeded`; an over-cap scratch directory stops the command,
-removes files from scratch largest-first until it is back under the 512 MiB
-cap (without following symlinks), logs a warning, and reports
-`scratch directory limit exceeded`. A limit that cannot be applied fails
-closed: the command does not run, the failure is logged, and the model sees a
-command error rather than an unhardened or crashing harness. Because
+`file size limit exceeded`, and a fork failure from the process ceiling is
+reported as `process limit exceeded`. An over-cap scratch directory stops the
+command and removes only command-created or command-modified regular files,
+largest-first without following symlinks, until it is back under the 512 MiB
+cap; unchanged pre-existing shared scratch files are preserved (and logged if
+they alone exceed the cap). Logs record the removed bytes and the status line
+reports `scratch directory limit exceeded`. A limit that cannot be applied
+fails closed: the command does not run, the failure is logged, and the model
+sees a command error rather than an unhardened or crashing harness. Because
 `RLIMIT_NPROC` is per user, a host account already above 4,096 tasks will fail
 this setup closed rather than raising the limit.
 
@@ -768,7 +778,9 @@ boundary rather than rewriting the initial context or system prompt:
   live tool list; the host re-renders the bounded catalog and delivers it to
   the TUI, which queues an independent compact note of the form
   `[harness] MCP catalog updated:` followed by the same rendered section (empty
-  servers still say so explicitly).
+  servers still say so explicitly). Catalog text is escaped through the shared
+  untrusted-text primitive so workspace skill or MCP descriptions cannot forge
+  reserved markers in a harness note.
 - Saving settings that change MCP resolution (for example flipping the MCP
   master toggle or the workspace `.mcp.json` toggle, or adding/removing
   servers) rebuilds server resolution, tears down stale connections safely,

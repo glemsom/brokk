@@ -1,44 +1,5 @@
-//! Skill loader, frontmatter, catalog, and activation payload.
-//!
-//! Skills are directories containing a `SKILL.md` file with a tiny YAML
-//! frontmatter (`name`, `description`) and a markdown body. Brokk scans two
-//! roots:
-//!
-//! - `~/.agents/skills/*/SKILL.md` — the user's own, trusted skills;
-//! - `<workspace>/.agents/skills/*/SKILL.md` — repo content (same
-//!   prompt-injection class as `AGENTS.md`).
-//!
-//! Workspace skills win on a name collision; the shadowed user skill is kept
-//! in [`SkillLoader::shadowed`] so the UI can show the override. Malformed
-//! skills (bad or missing frontmatter) are logged with [`tracing::warn!`] and
-//! skipped: a broken skill never crashes the app.
-//!
-//! A third layer is embedded rather than scanned: the builtin capability
-//! contracts in `templates/builtin-skills/` (see `BUILTIN_SKILLS` and
-//! `docs/adr/0001-builtin-skills.md`). Neither root can shadow one, they lead
-//! the catalog and are exempt from its byte cap, and they stay resolvable when
-//! loading is disabled — a disabled toggle must not hide how to use the
-//! harness's own features.
-//!
-//! Metadata is validated leniently against the Agent Skills rules. A name over
-//! 64 characters, a non-kebab-case name, a name that differs from its parent
-//! directory, or a description over 1024 characters is logged with the skill
-//! path and the specific violation, but the skill still loads. Lengths are
-//! measured on semantic content, so a block scalar's trailing newline does not
-//! count. The name/directory check uses the scanned entry directory name, so a
-//! symlinked skill is validated against its link name, not the target. Only a
-//! missing, empty, or whitespace-only `name`/`description` skips a skill.
-//!
-//! Trust framing for untrusted text (including skill `brokk ctl skill` output
-//! delivered through bash) is defined once in `docs/trust-framing.md`; the
-//! activation payload's `trust:` label carries the advisory tier without
-//! restating the framing convention.
-//!
-//! Parsing is deliberately a two-key subset rather than a general YAML
-//! dependency. It supports plain and quoted values (including colons and
-//! escaped quotes), `|`/`>` block scalars with the usual chomping and
-//! indentation indicators, and `#` comments, which is all the emerging Agent
-//! Skills format needs.
+//! Skill loading, frontmatter, frozen catalog, and activation payloads.
+//! Contract: `docs/architecture.md` (prompt and skills); untrusted framing: `docs/trust-framing.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -88,7 +49,7 @@ const BUILTIN_SKILLS: &[(&str, &str)] = &[
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 
 /// Where a skill came from. Resolution order lives in
-/// [`SkillLoader::scan`], not in this enum's derived `Ord`.
+/// [`SkillLoader::refresh`], not in this enum's derived `Ord`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkillSource {
     /// `~/.agents/skills` — the user's own, trusted skills.
@@ -119,7 +80,7 @@ impl SkillSource {
     }
 
     /// Trust label carried by the activation payload for this skill source.
-    /// The payload and trust tiers are described in `docs/trust-framing.md`.
+    /// Payload and trust-tier contract: `docs/architecture.md`.
     pub fn trust_label(self) -> &'static str {
         match self {
             Self::User => "advisory project configuration",
@@ -403,11 +364,6 @@ impl SkillLoader {
         scanned.sort_by(|a, b| a.name.cmp(&b.name));
         resolved.extend(scanned);
         self.skills = resolved;
-    }
-
-    /// Rescans both roots, replacing the in-memory catalog.
-    pub fn scan(&mut self) {
-        self.refresh();
     }
 
     /// All resolved skills, sorted by name.

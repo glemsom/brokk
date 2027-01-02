@@ -925,7 +925,8 @@ fn run(cli: Cli) -> ExitCode {
             session_root: None,
         })
         .with_control_plane(control_plane.clone())
-        .with_control_plane_approvals(approval_tx.clone()),
+        .with_control_plane_approvals(approval_tx.clone())
+        .with_git_hook_warnings(sandbox.git_hook_warning_state()),
     );
     let handler: Arc<dyn CtlHandler> = Arc::new(SubagentCtl::new(base, manager.clone()));
 

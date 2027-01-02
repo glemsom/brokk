@@ -1,37 +1,5 @@
-//! Escape-hatch methods: open_in_browser, subagent, skill.
-//!
-//! [`CtlHandler`] is the seam between the transport ([`super::server`]) and the
-//! product. [`HostCtl`] serves the host-side methods (`open_in_browser`); the
-//! skill and subagent wrappers implement the rest:
-//!
-//! - [`crate::ctl::CompactCtl`] forwards [`CtlHandler::compact`] to the TUI;
-//! - [`crate::ctl::SkillCtl`] resolves [`CtlHandler::skill`] to the skill body;
-//! - [`crate::subagent::SubagentCtl`] implements [`CtlHandler::subagent_spawn`],
-//!   [`CtlHandler::subagent_wait`], and [`CtlHandler::subagent_status`].
-//!
-//! The usual composition is a small wrapper that holds a [`HostCtl`] (or an
-//! `Arc<dyn CtlHandler>`) and delegates the methods it does not own:
-//!
-//! ```ignore
-//! struct AppCtl { host: HostCtl, skills: SkillLoader, subagents: SubagentManager }
-//!
-//! #[async_trait::async_trait]
-//! impl CtlHandler for AppCtl {
-//!     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
-//!         self.host.open_in_browser(target).await
-//!     }
-//! }
-//! ```
-//!
-//! Every default method is a *method error* (`exit 1` at the CLI), never a
-//! silent success, so a model that calls a method the running build has not
-//! wired up gets actionable feedback.
-//!
-//! Host-privileged methods (`open_in_browser`, `subagent_spawn`, `mcp_call`,
-//! `mcp_list`, `mcp_describe`) require user confirmation when the caller is
-//! sandbox-originated or unclassified; see [`crate::ctl::approval`]. Routine
-//! in-sandbox methods (`skill`, `compact`, `subagent_wait`, `subagent_status`)
-//! remain ungated.
+//! Escape-hatch method handlers and the `CtlHandler` seam.
+//! Contract: `docs/architecture.md` — ctl and subagents.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};

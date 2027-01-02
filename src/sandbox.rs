@@ -1,46 +1,18 @@
-//! Bubblewrap sandbox argv, writable-path set, and boot check.
-//!
-//! Contract: `docs/architecture.md` — sandbox, SSH agent forwarding, SSH
-//! config shadow, and keyring forwarding sections.
-//!
-//! [`WritablePaths`] is the single source of truth for writable roots: the
-//! same paths feed the bwrap argv and [`Sandbox::describe_paths`], so the
-//! model-facing description cannot drift from enforcement. The session's
-//! [`SessionLayout`] supplies the private root that is masked, the read-only
-//! artifact roots exposed at their documented paths, and the control socket
-//! exposed on a non-writable parent.
-//!
-//! Private SSH key material is hidden from the sandbox by a tmpfs over
-//! `$HOME/.ssh` with the non-secret regular files re-bound over it, because a
-//! readable key is exfiltratable while an agent is only a signing oracle.
-//! Symlinked and other non-regular `~/.ssh` entries are skipped, never copied
-//! through.
-//!
-//! Resource limits (`ResourceLimits`) are part of the confinement contract:
-//! process count, per-file size, core dumps, and the session scratch ceiling
-//! are applied by `bash.rs` alongside process-group setup, with the scratch
-//! ceiling enforced host-side across the shared `/tmp` backing directory.
-//!
-//! Writable binds normally shadow a host path with itself; `/tmp` is the one
-//! whose source is elsewhere, the parent session's scratch dir, so short
-//! hardcoded paths and a shared scratch tree work regardless of where the
-//! session dir lives on the host. The shared `/tmp` mount lets agents hand
-//! files to each other, while each agent's temp variables point at its own
-//! `/tmp/<session-dir-basename>` subdirectory; that separation is a convention,
-//! not isolation, because agents can still reach sibling paths under `/tmp`.
+//! Bubblewrap sandbox argv, writable-path set, resource limits, and boot check.
+//! Contract: `docs/architecture.md` — sandbox and resource-limit sections.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio::process::Command;
 
 use crate::config::{Config, SandboxConfig};
 use crate::dbus_proxy::{validate_host_bus_address, DbusProxy, DbusProxyHandle};
 use crate::error::{Error, Result};
-use crate::git_hooks::GitHookWarning;
+use crate::git_hooks::{GitHookWarning, GitHookWarningState};
 use crate::session::SessionLayout;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -425,10 +397,8 @@ pub struct Sandbox {
     ssh_dir: Option<PathBuf>,
     /// Why requested SSH key hiding did not apply, when it was bypassed.
     ssh_key_warning: Option<SshKeyHidingWarning>,
-    /// Latest hook-machinery change observed during a sandboxed command.
-    /// Shared across clones so subagents and the live trust rail see the same
-    /// warning.
-    git_hook_warning: Arc<Mutex<Option<GitHookWarning>>>,
+    /// Shared slot for the latest hook-machinery warning.
+    git_hook_warning: GitHookWarningState,
     /// Host files re-bound read-only over the tmpfs, in emitted order.
     ssh_shadow_files: Vec<PathBuf>,
     /// Resource ceilings applied to sandboxed commands and shared scratch.
@@ -692,7 +662,7 @@ impl Sandbox {
             ssh_config_shadow,
             ssh_dir,
             ssh_key_warning,
-            git_hook_warning: Arc::new(Mutex::new(None)),
+            git_hook_warning: GitHookWarningState::default(),
             ssh_shadow_files,
             resource_limits,
             child_limits,
@@ -845,19 +815,25 @@ impl Sandbox {
 
     /// Records a hook-machinery change detected after a sandboxed command.
     pub(crate) fn record_git_hook_warning(&self, warning: GitHookWarning) {
-        let mut guard = self
-            .git_hook_warning
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(warning);
+        self.git_hook_warning.record(warning);
     }
 
     /// The most recent hook-machinery change detected for this sandbox.
     pub fn git_hook_warning(&self) -> Option<GitHookWarning> {
-        self.git_hook_warning
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.git_hook_warning.get()
+    }
+
+    /// Returns the shareable warning slot so session peers (subagents,
+    /// rebuilt sandboxes) report into the same trust-rail state.
+    pub fn git_hook_warning_state(&self) -> GitHookWarningState {
+        self.git_hook_warning.clone()
+    }
+
+    /// Returns a copy of this sandbox wired to `state` for hook warnings.
+    pub fn with_git_hook_warning_state(&self, state: GitHookWarningState) -> Self {
+        let mut sandbox = self.clone();
+        sandbox.git_hook_warning = state;
+        sandbox
     }
 
     /// Whether the sandbox shares the host network.

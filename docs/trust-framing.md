@@ -34,6 +34,11 @@ left unchanged.
   and tool-derived fields use this form.
 - `untrusted::frame_untrusted` wraps a body in the untrusted-data frame below,
   escaping it with `escape_block` first.
+- `untrusted::first_untrusted_body_line` extracts the first content line from a
+  plain result or through an untrusted-data frame wrapper, so failed-tool
+  classification does not re-encode frame grammar.
+- `untrusted::contains_raw_reserved_marker` detects any unescaped marker from
+  the marker table (including a line-leading `--- message `) for validation.
 
 ## Untrusted-data frame
 
@@ -85,14 +90,29 @@ command or argument summary, failure classification, and one-line error — goes
 through `untrusted::escape_inline`. Tool output that begins with marker-looking
 text therefore appears as escaped data, never as a second harness instruction.
 
+## Catalog update notes
+
+Mid-session skills and MCP catalog notes are `Role::System` messages beginning
+with `[harness]`, but their catalog text contains workspace skill descriptions
+and MCP server/tool text. The catalog body is escaped through
+`untrusted::escape_block` before embedding, so a description containing a
+reserved marker (`[harness]`, frame markers, the notice, the summary sentinel,
+or a line-leading `--- message `) appears in escaped form and cannot forge
+harness structure or invalidate persisted history.
+
 ## Harness-prefix integrity
 
 A system-role message is harness-authored only when it starts with `[harness]`
-and carries no other raw `[harness]` marker after that prefix. The edit
-validator enforces this structurally with the named
-`UntrustedAfterHarnessMarker` violation: untrusted-derived text placed after a
-system message's harness prefix must have gone through the escaping primitive,
-so its marker appears as `\[harness\]` rather than a second raw `[harness]`.
+and carries no other raw marker from the reserved marker table after that
+prefix. The edit validator enforces this structurally with the named
+`UntrustedAfterHarnessMarker` violation using the shared
+`untrusted::contains_raw_reserved_marker` primitive: untrusted-derived text
+placed after a system message's harness prefix must have gone through the
+escaping primitive, so markers appear as `\[harness\]` (or the corresponding
+escaped form) rather than raw reserved markers. A canonical compaction summary
+is the sole exception for its single trailing raw
+`[end of compacted context summary]` frame terminator; any other raw reserved
+marker after its prefix is still rejected.
 
 The compaction summary frame applies the same convention: its single leading
 `[harness]` prefix opens the frame, an explicit untrusted-derived-context notice

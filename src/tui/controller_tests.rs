@@ -68,8 +68,8 @@ fn active_trust_surfaces_latest_control_plane_caller() {
         .control_plane
         .last
         .expect("control-plane caller is visible on the trust rail");
-    assert_eq!(last.origin, crate::ctl::PeerOrigin::Sandbox);
-    assert_eq!(last.pid, Some(4242));
+    assert_eq!(last.identity.origin, crate::ctl::PeerOrigin::Sandbox);
+    assert_eq!(last.identity.pid, Some(4242));
 }
 
 #[test]
@@ -448,6 +448,33 @@ fn active_trust_surfaces_git_hook_warning_from_live_sandbox() {
         .expect("trust rail must reflect the live sandbox hook warning");
     assert!(warning.to_string().contains("core.hooksPath"));
     assert!(warning.to_string().contains("/tmp/evil"));
+}
+
+#[test]
+fn settings_save_rebuild_preserves_shared_git_hook_warning() {
+    let (deps, _config_path) = deps();
+    deps.sandbox
+        .record_git_hook_warning(crate::git_hooks::GitHookWarning::new(vec![
+            "new hook /work/.git/hooks/pre-commit".to_string(),
+        ]));
+    let mut app = App::new(deps);
+    let mut config = app
+        .deps
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    config
+        .sandbox
+        .extra_writable_paths
+        .push(app.deps.workspace.join("extra-writable"));
+    app.save_settings(config);
+
+    let warning = app
+        .active_trust()
+        .git_hook_warning
+        .expect("rebuilding the sandbox must keep the shared hook warning");
+    assert!(warning.to_string().contains("pre-commit"));
 }
 
 #[test]

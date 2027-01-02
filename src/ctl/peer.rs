@@ -1,17 +1,5 @@
-//! Kernel-backed identification of control-plane callers.
-//!
-//! The control socket is reachable from inside the sandbox because the
-//! sandbox runs as the same uid. Origin is therefore decided from kernel
-//! evidence only: `SO_PEERCRED` gives the peer's effective uid and pid, and
-//! the peer's `/proc/<pid>/ns/user` namespace identity is compared with the
-//! server's own. A caller in the host user namespace is [`PeerOrigin::Host`];
-//! any other user namespace is [`PeerOrigin::Sandbox`]. Environment, working
-//! directory, and request fields are never consulted, so the caller cannot
-//! influence the result.
-//!
-//! Every same-uid accepted connection is recorded in a shared
-//! [`ControlPlaneObserver`] so the trust rail can show the latest caller and
-//! per-origin counts in-session.
+//! Kernel-backed control-plane caller identification and observation.
+//! Contract: `docs/architecture.md` — ctl and subagents.
 
 use std::fmt;
 use std::os::unix::fs::MetadataExt;
@@ -67,11 +55,9 @@ pub struct PeerIdentity {
 }
 
 /// One accepted caller as recorded for the trust rail.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlPlaneCaller {
-    pub origin: PeerOrigin,
-    pub pid: Option<u32>,
-    pub uid: u32,
+    pub identity: PeerIdentity,
     /// Canonical method name once the request parsed; `None` for a caller
     /// that disconnected, sent a malformed request, or used an unknown method.
     pub method: Option<Method>,
@@ -137,9 +123,7 @@ impl ControlPlaneObserver {
             PeerOrigin::Unknown => state.posture.unknown_calls += 1,
         }
         state.posture.last = Some(ControlPlaneCaller {
-            origin: identity.origin,
-            pid: identity.pid,
-            uid: identity.uid,
+            identity: *identity,
             method: None,
         });
         ObservationId(id)
@@ -262,8 +246,8 @@ mod tests {
         assert_eq!(posture.unknown_calls, 0);
         assert_eq!(posture.total_calls(), 2);
         let last = posture.last.expect("last caller");
-        assert_eq!(last.origin, PeerOrigin::Sandbox);
-        assert_eq!(last.pid, Some(2));
+        assert_eq!(last.identity.origin, PeerOrigin::Sandbox);
+        assert_eq!(last.identity.pid, Some(2));
         assert_eq!(last.method, Some(Method::Skill));
     }
 }

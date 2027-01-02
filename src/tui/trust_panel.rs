@@ -135,7 +135,7 @@ fn provenance_accent(healthy: bool) -> Color {
 /// sandbox-originated or unclassified peers.
 fn control_plane_accent(info: &TrustInfo) -> Option<Color> {
     let last = info.control_plane.last.as_ref()?;
-    Some(match last.origin {
+    Some(match last.identity.origin {
         PeerOrigin::Host => theme::ACCENT_DIM,
         PeerOrigin::Sandbox | PeerOrigin::Unknown => theme::WARN,
     })
@@ -864,7 +864,7 @@ fn control_plane_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     vec![
         Line::from(vec![
             Span::styled("Caller  ", theme::muted()),
-            Span::styled(last.origin.label().to_string(), origin_style),
+            Span::styled(last.identity.origin.label().to_string(), origin_style),
         ]),
         Line::from(vec![
             Span::styled("Method  ", theme::muted()),

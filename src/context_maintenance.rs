@@ -10,9 +10,7 @@ use crate::config::{
 use crate::estimator::{compaction_eligible, ContextSize, TokenCalibration, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{redact_credentials, ChatMessage, Role, ToolCall};
-use crate::untrusted::{
-    escape_inline, UNTRUSTED_CLOSE_MARKER, UNTRUSTED_NOTICE, UNTRUSTED_OPEN_MARKER,
-};
+use crate::untrusted::escape_inline;
 
 /// Recent verbatim tail budget as a percentage of the configured window.
 pub const RECENT_TAIL_PERCENT: usize = 15;
@@ -727,38 +725,13 @@ fn classify_tool_failure(content: &str) -> Option<FailureInfo> {
     } else {
         format!("exit code: {status}")
     };
-    let error_line = first_failure_output_line(lines)
+    let error_line = crate::untrusted::first_untrusted_body_line(lines)
         .map(|line| single_line_summary(line.trim(), TOOL_ERROR_SUMMARY_CHARS))
         .unwrap_or_else(|| "(no output)".to_string());
     Some(FailureInfo {
         classification,
         error_line,
     })
-}
-
-/// Returns the first content line of a tool result, skipping an untrusted-data
-/// frame's opening marker, notice, blank lines, and closing marker.
-fn first_failure_output_line<'a>(lines: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let mut in_frame = false;
-    for line in lines {
-        let trimmed = line.trim();
-        if !in_frame {
-            if trimmed == UNTRUSTED_OPEN_MARKER {
-                in_frame = true;
-            } else if !trimmed.is_empty() {
-                return Some(line);
-            }
-            continue;
-        }
-        if trimmed.is_empty() || trimmed == UNTRUSTED_NOTICE {
-            continue;
-        }
-        if trimmed == UNTRUSTED_CLOSE_MARKER {
-            return None;
-        }
-        return Some(line);
-    }
-    None
 }
 
 fn failed_tool_stub(call: &ToolCall, failure: &FailureInfo) -> ChatMessage {

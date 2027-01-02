@@ -1,12 +1,5 @@
-//! User-confirmation gate for host-privileged control-plane methods.
-//!
-//! Host-originated callers bypass the gate entirely. A sandbox-originated or
-//! unclassified peer asking for a host-privileged method sends a
-//! [`ControlPlaneApprovalRequest`] to the TUI and waits for the user's answer.
-//! With no interactive bridge available the call is refused with an actionable
-//! method error; it is never auto-approved. Dropping the waiting future (for
-//! example because the client disconnected) drops the reply receiver, so a
-//! later user decision is ignored cleanly.
+//! Confirmation gate for host-privileged control-plane methods.
+//! Contract: `docs/architecture.md` — ctl and subagents.
 
 use std::fmt;
 
@@ -44,28 +37,36 @@ pub enum ControlPlaneDetail {
 }
 
 impl ControlPlaneDetail {
-    /// One-line description naming the affected target, server, or tool.
-    pub fn summary(&self) -> String {
+    /// Display rows shown in the confirmation modal, in label/value order.
+    pub fn fields(&self) -> Vec<(&'static str, String)> {
         match self {
-            Self::OpenInBrowser { target } => format!("open {target}"),
+            Self::OpenInBrowser { target } => vec![("Target", target.clone())],
             Self::SubagentSpawn {
                 name,
                 prompt_preview,
-                ..
-            } => match name {
-                Some(name) if !name.is_empty() => format!("spawn subagent {name}"),
-                _ => format!("spawn subagent: {prompt_preview}"),
-            },
-            Self::McpCall { server, tool } => format!("call {server}/{tool}"),
-            Self::McpList {
-                server: Some(server),
-            } => format!("list {server}"),
-            Self::McpList { server: None } => "list configured servers".to_string(),
-            Self::McpDescribe {
-                server,
-                tool: Some(tool),
-            } => format!("describe {server}/{tool}"),
-            Self::McpDescribe { server, tool: None } => format!("describe {server}"),
+            } => vec![
+                (
+                    "Name",
+                    name.clone().unwrap_or_else(|| "(from prompt)".to_string()),
+                ),
+                ("Prompt", prompt_preview.clone()),
+            ],
+            Self::McpCall { server, tool } => {
+                vec![("Server", server.clone()), ("Tool", tool.clone())]
+            }
+            Self::McpList { server } => vec![(
+                "Server",
+                server
+                    .clone()
+                    .unwrap_or_else(|| "all configured".to_string()),
+            )],
+            Self::McpDescribe { server, tool } => vec![
+                ("Server", server.clone()),
+                (
+                    "Tool",
+                    tool.clone().unwrap_or_else(|| "all tools".to_string()),
+                ),
+            ],
         }
     }
 }
@@ -97,8 +98,7 @@ impl fmt::Debug for ControlPlaneApprovalRequest {
 /// channel. A gate without a sender refuses instead of approving.
 #[derive(Debug, Clone, Default)]
 pub struct ControlPlaneGate {
-    requests: Option<mpsc::UnboundedSender<ControlPlaneApprovalRequest>>,
-    session_id: String,
+    interactive: Option<(mpsc::UnboundedSender<ControlPlaneApprovalRequest>, String)>,
 }
 
 impl ControlPlaneGate {
@@ -108,21 +108,13 @@ impl ControlPlaneGate {
         session_id: impl Into<String>,
     ) -> Self {
         Self {
-            requests: Some(requests),
-            session_id: session_id.into(),
+            interactive: Some((requests, session_id.into())),
         }
     }
 
     /// Builds a gate with no interactive user; non-host calls are refused.
-    pub fn headless(session_id: impl Into<String>) -> Self {
-        Self {
-            requests: None,
-            session_id: session_id.into(),
-        }
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    pub fn headless() -> Self {
+        Self::default()
     }
 
     /// Authorizes `method` for a peer. Host callers and routine in-sandbox
@@ -133,7 +125,7 @@ impl ControlPlaneGate {
         method: Method,
         detail: ControlPlaneDetail,
     ) -> CtlResult<()> {
-        if identity.origin == PeerOrigin::Host || !method.requires_confirmation_from_sandbox() {
+        if identity.origin == PeerOrigin::Host || !method.requires_confirmation_from_non_host() {
             return Ok(());
         }
         let caller = match identity.origin {
@@ -141,7 +133,7 @@ impl ControlPlaneGate {
             PeerOrigin::Unknown => "unclassified",
             PeerOrigin::Host => "host-originated",
         };
-        let Some(sender) = &self.requests else {
+        let Some((sender, session_id)) = &self.interactive else {
             return Err(CtlError::method(format!(
                 "{caller} {method_name} requires user confirmation, but no interactive user is available",
                 method_name = method.name()
@@ -150,7 +142,7 @@ impl ControlPlaneGate {
         let (reply, response) = oneshot::channel();
         sender
             .send(ControlPlaneApprovalRequest {
-                session_id: self.session_id.clone(),
+                session_id: session_id.clone(),
                 origin: identity.origin,
                 method,
                 detail,
@@ -288,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn headless_gate_refuses_sandbox_callers_with_a_clear_reason() {
-        let gate = ControlPlaneGate::headless("session-1");
+        let gate = ControlPlaneGate::headless();
         let error = gate
             .authorize(&sandbox(), Method::McpCall, detail())
             .await

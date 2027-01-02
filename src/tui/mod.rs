@@ -1180,12 +1180,7 @@ impl App {
         if request.reply.is_closed() {
             return;
         }
-        let session_label = self
-            .tabs
-            .tab_for_session(&request.session_id)
-            .and_then(|id| self.tabs.tab(id))
-            .map(|tab| tab.transcript_snapshot().name.to_string())
-            .unwrap_or_else(|| "closed session".to_string());
+        let session_label = self.tabs.session_label(&request.session_id);
         self.input.approval.push(request, session_label);
     }
 
@@ -1968,7 +1963,9 @@ impl App {
                 self.deps.session.layout(),
                 posture,
             ) {
-                Ok(sandbox) => Some(sandbox),
+                Ok(sandbox) => Some(
+                    sandbox.with_git_hook_warning_state(self.deps.sandbox.git_hook_warning_state()),
+                ),
                 Err(error) => {
                     let message = format!("cannot apply sandbox settings: {error:#}");
                     if let Some(settings) = self.input.settings.as_mut() {
@@ -2037,9 +2034,6 @@ impl App {
             self.tabs.clear_auto_close_deferrals();
         }
         if let Some(sandbox) = new_sandbox {
-            if let Some(warning) = self.deps.sandbox.git_hook_warning() {
-                sandbox.record_git_hook_warning(warning);
-            }
             self.deps.sandbox = Arc::new(sandbox);
         }
         // Rebuild only from workspace/sandbox: the stable system

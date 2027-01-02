@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::ctl::{ControlPlaneApprovalRequest, ControlPlaneDetail};
+use crate::ctl::ControlPlaneApprovalRequest;
 use crate::tui::theme;
 
 /// One request waiting for a user decision.
@@ -143,44 +143,11 @@ impl ApprovalPane {
                 value(request.method.name().to_string()),
             ]),
         ];
-        match &request.detail {
-            ControlPlaneDetail::OpenInBrowser { target } => {
-                lines.push(Line::from(vec![label("Target   "), value(target.clone())]));
-            }
-            ControlPlaneDetail::SubagentSpawn {
-                name,
-                prompt_preview,
-            } => {
-                lines.push(Line::from(vec![
-                    label("Name     "),
-                    value(name.clone().unwrap_or_else(|| "(from prompt)".to_string())),
-                ]));
-                lines.push(Line::from(vec![
-                    label("Prompt   "),
-                    value(prompt_preview.clone()),
-                ]));
-            }
-            ControlPlaneDetail::McpCall { server, tool } => {
-                lines.push(Line::from(vec![label("Server   "), value(server.clone())]));
-                lines.push(Line::from(vec![label("Tool     "), value(tool.clone())]));
-            }
-            ControlPlaneDetail::McpList { server } => {
-                lines.push(Line::from(vec![
-                    label("Server   "),
-                    value(
-                        server
-                            .clone()
-                            .unwrap_or_else(|| "all configured".to_string()),
-                    ),
-                ]));
-            }
-            ControlPlaneDetail::McpDescribe { server, tool } => {
-                lines.push(Line::from(vec![label("Server   "), value(server.clone())]));
-                lines.push(Line::from(vec![
-                    label("Tool     "),
-                    value(tool.clone().unwrap_or_else(|| "all tools".to_string())),
-                ]));
-            }
+        for (field_label, field_value) in request.detail.fields() {
+            lines.push(Line::from(vec![
+                label(&format!("{field_label:<9}")),
+                value(field_value),
+            ]));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![

@@ -8,11 +8,13 @@
 //! `setrlimit` ceilings (fail closed) and the host monitors the session scratch
 //! directory against its byte cap while the call runs.
 
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,9 +41,9 @@ pub const TIMEOUT_EXIT_CODE: i32 = 124;
 pub const LIMIT_EXIT_CODE: i32 = 1;
 
 /// How often the host samples the session scratch directory while a command
-/// runs. Overshoot between samples is bounded by what the process writes in
-/// one interval and is reclaimed immediately when the limit is detected.
-const SCRATCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// runs. Residual overshoot is bounded by what the process writes between two
+/// samples and is reclaimed by trimming command-created files after the call.
+const SCRATCH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Applies `setrlimit` calls in the forked child before exec. Any failure is
 /// returned so the spawn fails closed instead of running without the limit.
@@ -97,8 +99,9 @@ fn build_tool() -> ToolDefinition {
     reported as 'killed by signal <n>'. Resource limits apply to every command: at most \
     {max_processes} processes, {max_file_size_mib} MiB per written file, and the shared \
     session scratch directory (/tmp) is capped at {scratch_limit_mib} MiB (hitting it \
-    stops the command and removes files from /tmp to restore the cap). A file-size or \
-    scratch limit bite is reported in the status line. Every call must include \
+    stops the command and removes command-created files from /tmp to restore the cap). A \
+    process, file-size, or scratch limit bite is reported in the status line. Every call \
+    must include \
     `description`: one short plain-language sentence, in the user's language and active \
     voice, ~5-10 words, saying what the command does for a person who cannot see it. \
     Never echo flags, paths, or command text — describe the intent and effect. Examples: \
@@ -237,6 +240,7 @@ struct Capture {
     bytes: u64,
     lines: u64,
     truncated: bool,
+    fork_failure: bool,
 }
 
 /// Runs one `bash` call and captures its output.
@@ -265,19 +269,20 @@ pub async fn execute(
         .with_context(|| format!("failed to create capture file {}", path.display()))?;
 
     let (read_end, stdout_end, stderr_end) = output_pipe()?;
-    let hooks_before = git_hooks::snapshot(&sandbox.writable().workspace);
+    let hooks = git_hooks::HookWatch::start(&sandbox.writable().workspace);
 
     let scratch_path = sandbox.tmp_source().to_path_buf();
     let scratch_limit = sandbox.resource_limits().scratch_bytes;
-    if scratch_size(&scratch_path) > scratch_limit {
-        let report = trim_scratch_to_limit(&scratch_path, scratch_limit);
+    let scratch_baseline = scratch_snapshot(&scratch_path);
+    let baseline_total: u64 = scratch_baseline
+        .values()
+        .fold(0u64, |total, stamp| total.saturating_add(stamp.len));
+    if baseline_total > scratch_limit {
         tracing::warn!(
             scratch = %scratch_path.display(),
             limit_bytes = scratch_limit,
-            removed_files = report.removed_files,
-            removed_bytes = report.removed_bytes,
-            remaining_bytes = report.remaining_bytes,
-            "scratch directory was already over its limit; removed files before running command"
+            baseline_bytes = baseline_total,
+            "scratch directory was already over its limit; preserving pre-existing files while command runs"
         );
     }
 
@@ -288,6 +293,8 @@ pub async fn execute(
     command.kill_on_drop(true);
     let child_limits = sandbox.child_limits().to_vec();
     let max_file_size_bytes = sandbox.resource_limits().max_file_size_bytes;
+    let max_processes = sandbox.resource_limits().max_processes;
+    let (limit_pipe_read, limit_pipe_write) = create_cloexec_pipe()?;
     // Both postures run the same child hardening. The bubblewrap posture gets it
     // as defence in depth against a setuid/setgid binary inside the sandbox; the
     // unsafe posture runs bash as the user, and NNP only refuses privilege
@@ -310,12 +317,15 @@ pub async fn execute(
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            apply_child_limits(&child_limits).map_err(|error| {
-                std::io::Error::new(
+            if let Err(error) = apply_child_limits(&child_limits) {
+                let marker = b"L";
+                let _ = libc::write(limit_pipe_write, marker.as_ptr().cast(), marker.len());
+                return Err(std::io::Error::new(
                     error.kind(),
                     format!("failed to apply sandbox resource limits: {error}"),
-                )
-            })
+                ));
+            }
+            Ok(())
         });
     }
 
@@ -324,15 +334,28 @@ pub async fn execute(
     // Dropping the Command closes the parent's copies of the pipe write ends;
     // otherwise the read end would never see EOF.
     drop(command);
+    close_fd(limit_pipe_write);
+    let limit_setup_failed = if spawn_result.is_err() {
+        let mut marker = [0u8; 1];
+        let read = unsafe { libc::read(limit_pipe_read, marker.as_mut_ptr().cast(), marker.len()) };
+        read == 1 && marker[0] == b'L'
+    } else {
+        false
+    };
+    close_fd(limit_pipe_read);
     let mut child = match spawn_result {
         Ok(child) => child,
+        Err(error) if !limit_setup_failed => {
+            return Err(error)
+                .with_context(|| format!("failed to start bash command ({})", call.command));
+        }
         Err(error) => {
             let message = format!(
                 "failed to start bash command ({}): {error}; child setup \
-                 (sandbox resource limits / exec) failed closed",
+                 (sandbox resource limits) failed closed",
                 call.command
             );
-            tracing::warn!(%message, "sandboxed command failed child setup");
+            tracing::warn!(%message, "sandboxed command failed limit setup");
             let elapsed = started.elapsed();
             let output = format!(
                 "exit code: {LIMIT_EXIT_CODE} (sandbox setup failed) · elapsed {}\n\nerror: {message}",
@@ -367,6 +390,7 @@ pub async fn execute(
     let scratch_monitor = tokio::spawn(scratch_monitor(
         scratch_path.clone(),
         scratch_limit,
+        baseline_total,
         scratch_stop.clone(),
         scratch_breached.clone(),
         pid,
@@ -393,8 +417,7 @@ pub async fn execute(
     scratch_stop.cancel();
     let _ = scratch_monitor.await;
 
-    let hooks_after = git_hooks::snapshot(&sandbox.writable().workspace);
-    let git_hook_warning = git_hooks::diff(hooks_before, hooks_after);
+    let git_hook_warning = hooks.finish(&sandbox.writable().workspace);
     if let Some(warning) = &git_hook_warning {
         tracing::warn!(%warning, "git hook machinery changed during a sandboxed command");
         sandbox.record_git_hook_warning(warning.clone());
@@ -407,20 +430,28 @@ pub async fn execute(
     let elapsed = started.elapsed();
 
     let mut scratch_limit_hit = scratch_breached.load(Ordering::SeqCst);
-    if scratch_size(&scratch_path) > scratch_limit {
-        scratch_limit_hit = true;
-    }
-    if scratch_limit_hit {
-        let report = trim_scratch_to_limit(&scratch_path, scratch_limit);
+    let final_scratch_size = scratch_size(&scratch_path);
+    if final_scratch_size > scratch_limit {
+        let report = trim_scratch_to_limit(&scratch_path, scratch_limit, &scratch_baseline);
+        if report.removed_files > 0 || baseline_total <= scratch_limit {
+            scratch_limit_hit = true;
+        }
         tracing::warn!(
             scratch = %scratch_path.display(),
             limit_bytes = scratch_limit,
             removed_files = report.removed_files,
             removed_bytes = report.removed_bytes,
             remaining_bytes = report.remaining_bytes,
-            "scratch directory limit exceeded; stopped command and restored scratch under limit"
+            "scratch directory limit exceeded; stopped command and trimmed command-created files"
+        );
+    } else if scratch_limit_hit {
+        tracing::warn!(
+            scratch = %scratch_path.display(),
+            limit_bytes = scratch_limit,
+            "scratch directory limit exceeded; stopped command before it filled the shared scratch tree"
         );
     }
+    let process_limit_hit = capture.fork_failure;
 
     let signal = exit_status_signal(&status);
     let mut exit_code = if timed_out || interrupted {
@@ -428,7 +459,7 @@ pub async fn execute(
     } else {
         exit_status_code(&status)
     };
-    if scratch_limit_hit {
+    if !timed_out && !interrupted && (scratch_limit_hit || process_limit_hit) {
         exit_code = Some(LIMIT_EXIT_CODE);
     }
 
@@ -439,7 +470,16 @@ pub async fn execute(
     if scratch_limit_hit {
         limit_reason = Some("scratch directory limit exceeded");
         limit_notice = format!(
-            "warning: scratch directory limit exceeded; command stopped and files were removed to restore scratch under {scratch_limit} bytes."
+            "warning: scratch directory limit exceeded; command stopped and command-created files were removed to restore scratch under {scratch_limit} bytes."
+        );
+    } else if process_limit_hit {
+        limit_reason = Some("process limit exceeded");
+        limit_notice = format!(
+            "warning: process limit exceeded; the per-user process limit is {max_processes}."
+        );
+        tracing::warn!(
+            limit_processes = max_processes,
+            "sandboxed command hit the process-count limit"
         );
     } else if file_size_limit_hit {
         limit_reason = Some("file size limit exceeded");
@@ -507,6 +547,7 @@ pub async fn execute(
 async fn scratch_monitor(
     root: PathBuf,
     limit: u64,
+    baseline_total: u64,
     stop: CancellationToken,
     breached: Arc<AtomicBool>,
     pid: u32,
@@ -516,15 +557,36 @@ async fn scratch_monitor(
             _ = stop.cancelled() => return,
             _ = tokio::time::sleep(SCRATCH_POLL_INTERVAL) => {}
         }
-        if scratch_size(&root) > limit {
+        let size = scratch_size(&root);
+        if size > limit && size > baseline_total {
             breached.store(true, Ordering::SeqCst);
             tracing::warn!(
                 scratch = %root.display(),
                 limit_bytes = limit,
+                observed_bytes = size,
                 "scratch directory limit exceeded; stopping command"
             );
             kill_process_group(pid);
             return;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScratchFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    dev: u64,
+    ino: u64,
+}
+
+impl ScratchFileStamp {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
         }
     }
 }
@@ -535,8 +597,7 @@ struct ScratchTrim {
     remaining_bytes: u64,
 }
 
-fn scratch_size(root: &Path) -> u64 {
-    let mut total = 0u64;
+fn visit_scratch_regular_files(root: &Path, mut visit: impl FnMut(&Path, &std::fs::Metadata)) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -551,36 +612,46 @@ fn scratch_size(root: &Path) -> u64 {
             if file_type.is_dir() {
                 stack.push(path);
             } else if file_type.is_file() {
-                total = total.saturating_add(metadata.len());
+                visit(&path, &metadata);
             }
         }
     }
+}
+
+fn scratch_snapshot(root: &Path) -> HashMap<PathBuf, ScratchFileStamp> {
+    let mut files = HashMap::new();
+    visit_scratch_regular_files(root, |path, metadata| {
+        files.insert(
+            path.to_path_buf(),
+            ScratchFileStamp::from_metadata(metadata),
+        );
+    });
+    files
+}
+
+fn scratch_size(root: &Path) -> u64 {
+    let mut total = 0u64;
+    visit_scratch_regular_files(root, |_, metadata| {
+        total = total.saturating_add(metadata.len());
+    });
     total
 }
 
-fn trim_scratch_to_limit(root: &Path, limit: u64) -> ScratchTrim {
-    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+fn trim_scratch_to_limit(
+    root: &Path,
+    limit: u64,
+    baseline: &HashMap<PathBuf, ScratchFileStamp>,
+) -> ScratchTrim {
+    let mut files: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut total = 0u64;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let file_type = metadata.file_type();
-            if file_type.is_dir() {
-                stack.push(path);
-            } else if file_type.is_file() {
-                let len = metadata.len();
-                total = total.saturating_add(len);
-                files.push((path, len));
-            }
-        }
-    }
+    visit_scratch_regular_files(root, |path, metadata| {
+        let len = metadata.len();
+        total = total.saturating_add(len);
+        let unchanged_pre_existing = baseline
+            .get(path)
+            .is_some_and(|stamp| *stamp == ScratchFileStamp::from_metadata(metadata));
+        files.push((path.to_path_buf(), len, unchanged_pre_existing));
+    });
     let mut report = ScratchTrim {
         removed_files: 0,
         removed_bytes: 0,
@@ -589,10 +660,13 @@ fn trim_scratch_to_limit(root: &Path, limit: u64) -> ScratchTrim {
     if total <= limit {
         return report;
     }
-    files.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
-    for (path, len) in files {
+    files.sort_by_key(|(_, len, _)| std::cmp::Reverse(*len));
+    for (path, len, protected) in files {
         if report.remaining_bytes <= limit {
             break;
+        }
+        if protected {
+            continue;
         }
         match std::fs::remove_file(&path) {
             Ok(()) => {
@@ -610,6 +684,30 @@ fn trim_scratch_to_limit(root: &Path, limit: u64) -> ScratchTrim {
         }
     }
     report
+}
+
+fn create_cloexec_pipe() -> std::io::Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+fn close_fd(fd: i32) {
+    if fd >= 0 {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+fn contains_fork_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("fork: retry: resource temporarily unavailable")
+        || lower.contains("fork: resource temporarily unavailable")
+        || lower.contains("cannot fork")
+        || (lower.contains("fork") && lower.contains("resource temporarily unavailable"))
 }
 
 /// Formats a wall-clock duration for model-facing tool results.
@@ -631,6 +729,8 @@ async fn capture(mut read: tokio::fs::File, mut out: tokio::fs::File) -> std::io
     let mut bytes: u64 = 0;
     let mut lines: u64 = 0;
     let mut truncated = false;
+    let mut fork_failure = false;
+    let mut carry = String::new();
 
     loop {
         let read_len = read.read(&mut buffer).await?;
@@ -646,6 +746,22 @@ async fn capture(mut read: tokio::fs::File, mut out: tokio::fs::File) -> std::io
             out.write_all(&buffer[..take]).await?;
             bytes += take as u64;
             lines += buffer[..take].iter().filter(|byte| **byte == b'\n').count() as u64;
+            if !fork_failure {
+                let chunk = String::from_utf8_lossy(&buffer[..take]);
+                let window = format!("{carry}{chunk}");
+                if contains_fork_failure(&window) {
+                    fork_failure = true;
+                } else {
+                    carry = window
+                        .chars()
+                        .rev()
+                        .take(64)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                }
+            }
         }
         if take < read_len {
             truncated = true;
@@ -657,6 +773,7 @@ async fn capture(mut read: tokio::fs::File, mut out: tokio::fs::File) -> std::io
         bytes,
         lines,
         truncated,
+        fork_failure,
     })
 }
 
@@ -2016,6 +2133,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scratch_trim_preserves_unrelated_pre_existing_shared_files() {
+        let limit = 16 * 1024;
+        let fixture = Fixture::with_limits(
+            Posture::Unsafe,
+            ResourceLimits {
+                max_processes: DEFAULT_MAX_PROCESSES,
+                max_file_size_bytes: 1024 * 1024,
+                scratch_bytes: limit,
+            },
+        );
+        let scratch = fixture.session.tmp_dir();
+        let pre_existing = scratch.join("other-agent.bin");
+        std::fs::write(&pre_existing, vec![b'p'; 12 * 1024]).unwrap();
+        let created = scratch.join("new.bin");
+        let command = format!("head -c 8192 /dev/zero > '{}'", created.display());
+
+        let outcome = fixture.run(&command, None, 0).await;
+
+        assert_eq!(
+            outcome.exit_code,
+            Some(LIMIT_EXIT_CODE),
+            "{:?}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("scratch directory limit exceeded"),
+            "{:?}",
+            outcome.output
+        );
+        assert_eq!(
+            std::fs::metadata(&pre_existing).unwrap().len(),
+            12 * 1024,
+            "pre-existing shared scratch file must be preserved"
+        );
+        assert!(!created.exists(), "command-created file must be trimmed");
+        assert!(directory_size(&scratch) <= limit);
+    }
+
+    #[tokio::test]
+    async fn process_limit_fork_failure_is_reported_as_a_command_error() {
+        let fixture = Fixture::with_limits(
+            Posture::Unsafe,
+            ResourceLimits {
+                // The host test account already has more than one task, so a
+                // limit of one deterministically makes every child fork fail.
+                max_processes: 1,
+                max_file_size_bytes: 1024 * 1024,
+                scratch_bytes: 1024 * 1024,
+            },
+        );
+
+        let outcome = fixture
+            .run(
+                "i=0; while [ $i -lt 8 ]; do sleep 0.01 & i=$((i+1)); done; wait",
+                None,
+                0,
+            )
+            .await;
+
+        assert_eq!(
+            outcome.exit_code,
+            Some(LIMIT_EXIT_CODE),
+            "{:?}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("process limit exceeded"),
+            "{:?}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("per-user process limit is 1")
+                || outcome.output.contains("fork"),
+            "{:?}",
+            outcome.output
+        );
+    }
+
+    fn current_user_task_count() -> u64 {
+        let uid = unsafe { libc::getuid() };
+        let mut total = 0u64;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+                continue;
+            };
+            let Some(uid_line) = status.lines().find(|line| line.starts_with("Uid:")) else {
+                continue;
+            };
+            let Some(real_uid) = uid_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if real_uid != uid {
+                continue;
+            }
+            if let Ok(tasks) = std::fs::read_dir(entry.path().join("task")) {
+                total = total.saturating_add(tasks.count() as u64);
+            }
+        }
+        total.max(1)
+    }
+
+    #[tokio::test]
+    async fn real_bwrap_process_storm_fails_at_the_process_limit() {
+        let fixture = Fixture::with_limits(
+            Posture::Bubblewrap,
+            ResourceLimits {
+                max_processes: current_user_task_count().saturating_add(128),
+                max_file_size_bytes: 1024 * 1024,
+                scratch_bytes: 1024 * 1024,
+            },
+        );
+
+        let outcome = fixture
+            .run(
+                "i=0; while [ $i -lt 512 ]; do sleep 0.02 & i=$((i+1)); done; wait",
+                None,
+                0,
+            )
+            .await;
+        if outcome.exit_code != Some(LIMIT_EXIT_CODE) && userns_unavailable(&outcome.output) {
+            eprintln!(
+                "skipping real bwrap process-limit test: user namespaces unavailable: {}",
+                outcome.output
+            );
+            tracing::warn!(
+                reason = %outcome.output,
+                "skipping real bwrap process-limit test: user namespaces unavailable"
+            );
+            return;
+        }
+        assert_eq!(
+            outcome.exit_code,
+            Some(LIMIT_EXIT_CODE),
+            "{:?}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("process limit exceeded"),
+            "{:?}",
+            outcome.output
+        );
+    }
+
+    #[tokio::test]
     async fn scratch_writes_below_the_ceiling_are_kept() {
         let fixture = Fixture::with_limits(
             Posture::Unsafe,
@@ -2036,24 +2311,6 @@ mod tests {
     }
 
     fn directory_size(root: &Path) -> u64 {
-        let mut total = 0;
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if metadata.file_type().is_dir() {
-                    stack.push(path);
-                } else if metadata.file_type().is_file() {
-                    total += metadata.len();
-                }
-            }
-        }
-        total
+        scratch_size(root)
     }
 }

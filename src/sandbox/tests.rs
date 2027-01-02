@@ -3767,7 +3767,7 @@ async fn real_bwrap_control_plane_identifies_peer_origin() {
     assert_eq!(posture.sandbox_calls, 1, "{posture:?}");
     assert_eq!(posture.host_calls, 0, "{posture:?}");
     let last = posture.last.expect("sandbox caller recorded");
-    assert_eq!(last.origin, PeerOrigin::Sandbox);
+    assert_eq!(last.identity.origin, PeerOrigin::Sandbox);
     assert_eq!(last.method, Some(Method::OpenInBrowser));
 
     // The same method from the host still works and is classified as host.
@@ -3794,9 +3794,9 @@ async fn real_bwrap_control_plane_identifies_peer_origin() {
     assert_eq!(posture.host_calls, 1, "{posture:?}");
     assert_eq!(posture.sandbox_calls, 1, "{posture:?}");
     let last = posture.last.expect("host caller recorded");
-    assert_eq!(last.origin, PeerOrigin::Host);
+    assert_eq!(last.identity.origin, PeerOrigin::Host);
     assert_eq!(last.method, Some(Method::OpenInBrowser));
-    assert_eq!(last.pid, Some(std::process::id()));
+    assert_eq!(last.identity.pid, Some(std::process::id()));
 
     handle.shutdown().await.unwrap();
 }

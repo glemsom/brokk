@@ -1,26 +1,5 @@
-//! Newline-delimited JSON server over the session Unix socket.
-//!
-//! The socket lives in the session temp dir (`<session-dir>/brokk.sock`), which
-//! bwrap already mounts writable, so sandboxed `bash` reaches it with no extra
-//! plumbing. Access control is layered:
-//!
-//! - the socket file is created `0600` (owner-only),
-//! - every accepted connection is checked with `SO_PEERCRED`: only the
-//!   process's effective uid is served; anything else is closed silently, and
-//! - each accepted caller is classified as host- or sandbox-originated from
-//!   kernel evidence: the peer pid from `SO_PEERCRED` has its
-//!   `/proc/<pid>/ns/user` compared with the server's own user namespace.
-//!   Caller-supplied environment, working directory, and request fields are
-//!   never consulted. Accepted callers are logged and recorded in the shared
-//!   [`ControlPlaneObserver`] for the trust rail.
-//! - host-privileged methods (`open_in_browser`, `subagent_spawn`, and the MCP
-//!   bridge) require explicit user confirmation from sandbox-originated and
-//!   unclassified peers; with no interactive user they are refused. Host
-//!   callers and routine in-sandbox methods (`skill`, `compact`,
-//!   `subagent_wait`, `subagent_status`) are unchanged.
-//!
-//! The protocol is stateless: one newline-delimited JSON request and exactly one
-//! reply per connection. See [`super::proto`] for the envelope.
+//! Newline-delimited JSON server over the session Unix control socket.
+//! Contract: `docs/architecture.md` — ctl and subagents.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -102,12 +81,7 @@ impl CtlServer {
         handler: Arc<dyn CtlHandler>,
         observer: ControlPlaneObserver,
     ) -> Result<CtlServerHandle> {
-        Self::start_with_observer_and_gate(
-            path,
-            handler,
-            observer,
-            ControlPlaneGate::headless(String::new()),
-        )
+        Self::start_with_observer_and_gate(path, handler, observer, ControlPlaneGate::headless())
     }
 
     /// Like [`Self::start_with_observer`], but routes host-privileged requests
@@ -333,7 +307,7 @@ pub async fn dispatch_for_peer(
     identity: &PeerIdentity,
     gate: &ControlPlaneGate,
 ) -> Response {
-    if identity.origin != PeerOrigin::Host && method.requires_confirmation_from_sandbox() {
+    if identity.origin != PeerOrigin::Host && method.requires_confirmation_from_non_host() {
         let detail = match approval_detail(method, params) {
             Ok(detail) => detail,
             Err(error) => return Response::error_with_kind(error.to_string(), error.kind()),
@@ -589,8 +563,8 @@ mod tests {
         assert_eq!(posture.sandbox_calls, 0);
         assert_eq!(posture.unknown_calls, 0);
         let last = posture.last.expect("accepted caller recorded");
-        assert_eq!(last.origin, PeerOrigin::Host);
-        assert_eq!(last.uid, current_uid());
+        assert_eq!(last.identity.origin, PeerOrigin::Host);
+        assert_eq!(last.identity.uid, current_uid());
         assert_eq!(last.method, Some(Method::OpenInBrowser));
 
         handle.shutdown().await.unwrap();
@@ -701,7 +675,7 @@ mod tests {
     async fn sandbox_peer_host_privileged_call_is_refused_without_approval_bridge() {
         use crate::ctl::approval::ControlPlaneGate;
 
-        let gate = ControlPlaneGate::headless("session-1");
+        let gate = ControlPlaneGate::headless();
         let response = dispatch_for_peer(
             Method::OpenInBrowser,
             &json!({ "target": "https://example.com" }),
@@ -724,7 +698,7 @@ mod tests {
     async fn unknown_peer_host_privileged_call_fails_closed() {
         use crate::ctl::approval::ControlPlaneGate;
 
-        let gate = ControlPlaneGate::headless("session-1");
+        let gate = ControlPlaneGate::headless();
         let response = dispatch_for_peer(
             Method::McpCall,
             &json!({ "server": "docs", "tool": "search", "arguments": {} }),
@@ -835,7 +809,7 @@ mod tests {
     async fn sandbox_peer_routine_methods_stay_ungated() {
         use crate::ctl::approval::ControlPlaneGate;
 
-        let gate = ControlPlaneGate::headless("session-1");
+        let gate = ControlPlaneGate::headless();
         let response = dispatch_for_peer(
             Method::Skill,
             &json!({ "name": "deploy" }),
@@ -853,7 +827,7 @@ mod tests {
     async fn malformed_gated_request_is_rejected_before_prompting() {
         use crate::ctl::approval::ControlPlaneGate;
 
-        let gate = ControlPlaneGate::headless("session-1");
+        let gate = ControlPlaneGate::headless();
         let response = dispatch_for_peer(
             Method::OpenInBrowser,
             &json!({}),

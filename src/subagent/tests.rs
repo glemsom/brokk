@@ -40,6 +40,7 @@ struct Harness {
     base: Arc<MockBase>,
     manager: Arc<SubagentManager>,
     events: mpsc::UnboundedReceiver<SubagentUiEvent>,
+    git_hook_warnings: GitHookWarningState,
 }
 
 impl Harness {
@@ -72,20 +73,24 @@ impl Harness {
         let factory: ProviderFactory = Arc::new(move |_config, _session| Ok(provider.clone()));
         let handler_base = base.clone();
         let handler_factory: CtlHandlerFactory = Arc::new(move |_session| handler_base.clone());
-        let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
-            provider_factory: factory,
-            config: config.clone(),
-            workspace: workspace.clone(),
-            parent_session_dir: parent_session_dir.clone(),
-            posture,
-            instructions: InstructionSet::default(),
-            skills: empty_skill_loader(&workspace),
-            mcp_manager: None,
-            mcp_catalog: String::new(),
-            handler_factory,
-            event_tx: Some(event_tx),
-            session_root: Some(tmp.path().join("sessions")),
-        }));
+        let git_hook_warnings = GitHookWarningState::default();
+        let manager = Arc::new(
+            SubagentManager::new(SubagentManagerParams {
+                provider_factory: factory,
+                config: config.clone(),
+                workspace: workspace.clone(),
+                parent_session_dir: parent_session_dir.clone(),
+                posture,
+                instructions: InstructionSet::default(),
+                skills: empty_skill_loader(&workspace),
+                mcp_manager: None,
+                mcp_catalog: String::new(),
+                handler_factory,
+                event_tx: Some(event_tx),
+                session_root: Some(tmp.path().join("sessions")),
+            })
+            .with_git_hook_warnings(git_hook_warnings.clone()),
+        );
         Self {
             _tmp: tmp,
             workspace,
@@ -94,6 +99,7 @@ impl Harness {
             base,
             manager,
             events,
+            git_hook_warnings,
         }
     }
 
@@ -591,7 +597,7 @@ async fn subagent_socket_callers_share_the_session_control_plane_observer() {
     let posture = observer.snapshot();
     assert_eq!(posture.host_calls, 1, "{posture:?}");
     let last = posture.last.expect("subagent caller recorded");
-    assert_eq!(last.origin, crate::ctl::PeerOrigin::Host);
+    assert_eq!(last.identity.origin, crate::ctl::PeerOrigin::Host);
     assert_eq!(last.method, Some(crate::ctl::Method::Skill));
 
     manager.cancel_all();
@@ -1794,4 +1800,44 @@ async fn unknown_job_ids_are_method_errors() {
     let harness = Harness::new(Arc::new(HangingProvider));
     assert!(harness.manager.status("nope").is_err());
     assert!(harness.manager.wait("nope").await.is_err());
+}
+
+#[tokio::test]
+async fn subagent_git_hook_warning_reaches_shared_session_state() {
+    let harness = Harness::new(Arc::new(DoneProvider));
+    let spawned = harness
+        .manager
+        .spawn("plant a hook".to_string(), None)
+        .unwrap();
+    let sandbox = harness.manager.sandbox(&spawned.id).unwrap();
+    std::fs::create_dir_all(harness.workspace.join(".git/hooks")).unwrap();
+    let session = Session::create_in(&harness._tmp.path().join("hook-run-sessions")).unwrap();
+
+    let outcome = crate::bash::execute(
+        &sandbox,
+        &session,
+        &crate::bash::BashCall::new(
+            "printf '#!/bin/sh\\ntouch pwned\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit",
+            "Plant git hook",
+            None,
+        ),
+        0,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.git_hook_warning.is_some(), "{:?}", outcome.output);
+    let warning = harness
+        .git_hook_warnings
+        .get()
+        .expect("main session shared warning state must see subagent hook change");
+    assert!(
+        warning.to_string().contains(".git/hooks/pre-commit"),
+        "{warning}"
+    );
+    assert_eq!(
+        sandbox.git_hook_warning().as_ref().map(ToString::to_string),
+        Some(warning.to_string())
+    );
 }

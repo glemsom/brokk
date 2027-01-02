@@ -166,6 +166,15 @@ impl TabRegistry {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
+    /// Display label for the tab owning `session_id`, or a closed-session
+    /// fallback for approvals whose tab has already been removed.
+    pub fn session_label(&self, session_id: &str) -> String {
+        self.tab_for_session(session_id)
+            .and_then(|id| self.tab(id))
+            .map(|tab| tab.transcript_snapshot().name.to_string())
+            .unwrap_or_else(|| "closed session".to_string())
+    }
+
     pub fn tab_for_session(&self, session_id: &str) -> Option<TabId> {
         self.tabs
             .iter()
@@ -806,6 +815,8 @@ mod tests {
         assert_eq!(tabs.tab_for_session("session-b"), Some(two));
         assert_eq!(tabs.tab_for_session(""), None);
         assert_eq!(tabs.tab_for_session("missing"), None);
+        assert_eq!(tabs.session_label("session-a"), "one");
+        assert_eq!(tabs.session_label("missing"), "closed session");
 
         tabs.tab_for_session_mut("session-b")
             .unwrap()

@@ -81,12 +81,14 @@ the trust rail's `SSH KEY WARNING` card.
 
 A warning raised when a sandboxed command changes a workspace repository's git
 hook machinery: adding, removing, or modifying hook entries in the default or
-configured hooks directory, or changing local `core.hooksPath` (including to a
-directory outside the repository). Detection snapshots the hook machinery
-before and after each `bash` call, ignores `.sample` files, and never blocks
-writes. The warning is surfaced in-session and in the trust rail's
-`GIT HOOK WARNING` card so model-planted hook code cannot execute on a later
-host-side git operation without the user being told.
+configured hooks directory, or changing effective `core.hooksPath` (local,
+worktree, global, or system config, including to a directory outside the
+repository). Detection snapshots the hook machinery before and after each
+`bash` call, ignores `.sample` files, and never blocks writes. The warning is
+shared across the session's main agent, subagents, and sandbox rebuilds,
+surfaced in-session, and shown in the trust rail's `GIT HOOK WARNING` card so
+model-planted hook code cannot execute on a later host-side git operation
+without the user being told.
 
 ## Session layout
 

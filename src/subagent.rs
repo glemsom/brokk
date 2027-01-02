@@ -16,6 +16,7 @@ use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
 use crate::ctl::methods::delegate_ctl;
 use crate::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
+use crate::git_hooks::GitHookWarningState;
 use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
 use crate::session::{Session, TMP_DIR_NAME};
@@ -205,6 +206,7 @@ pub struct SubagentManager {
     control_plane: crate::ctl::ControlPlaneObserver,
     control_plane_approvals:
         Option<tokio::sync::mpsc::UnboundedSender<crate::ctl::ControlPlaneApprovalRequest>>,
+    git_hook_warnings: Option<GitHookWarningState>,
 }
 
 impl SubagentManager {
@@ -215,6 +217,7 @@ impl SubagentManager {
             jobs: Mutex::new(HashMap::new()),
             control_plane: crate::ctl::ControlPlaneObserver::new(),
             control_plane_approvals: None,
+            git_hook_warnings: None,
         }
     }
 
@@ -231,6 +234,13 @@ impl SubagentManager {
         approvals: tokio::sync::mpsc::UnboundedSender<crate::ctl::ControlPlaneApprovalRequest>,
     ) -> Self {
         self.control_plane_approvals = Some(approvals);
+        self
+    }
+
+    /// Shares the main session's git-hook warning slot so a hook planted from
+    /// a subagent surfaces on the same trust rail.
+    pub fn with_git_hook_warnings(mut self, state: GitHookWarningState) -> Self {
+        self.git_hook_warnings = Some(state);
         self
     }
 
@@ -320,6 +330,10 @@ impl SubagentManager {
             self.params.posture,
         )
         .and_then(|sandbox| sandbox.with_socket_override(&session.socket_path()))
+        .map(|sandbox| match &self.git_hook_warnings {
+            Some(state) => sandbox.with_git_hook_warning_state(state.clone()),
+            None => sandbox,
+        })
         .map_err(|error| CtlError::method(format!("cannot create subagent sandbox: {error}")))?;
 
         let base_handler = (self.params.handler_factory)(&session);
@@ -328,7 +342,7 @@ impl SubagentManager {
             Some(approvals) => {
                 crate::ctl::ControlPlaneGate::new(approvals.clone(), session.id().to_string())
             }
-            None => crate::ctl::ControlPlaneGate::headless(session.id().to_string()),
+            None => crate::ctl::ControlPlaneGate::headless(),
         };
         let ctl = CtlServer::start_with_observer_and_gate(
             session.socket_path(),

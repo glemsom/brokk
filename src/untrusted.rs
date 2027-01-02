@@ -33,29 +33,63 @@ pub fn frame_untrusted(body: &str) -> String {
     )
 }
 
-/// Returns whether `text` contains a raw (unescaped) `[harness]` marker,
-/// ignoring ASCII case.
-pub fn contains_raw_harness_marker(text: &str) -> bool {
-    text.to_ascii_lowercase()
-        .contains(&HARNESS_PREFIX.to_ascii_lowercase())
+const RESERVED_MARKERS: [&str; 5] = [
+    UNTRUSTED_NOTICE,
+    UNTRUSTED_OPEN_MARKER,
+    UNTRUSTED_CLOSE_MARKER,
+    HARNESS_PREFIX,
+    SUMMARY_END_MARKER,
+];
+
+const MESSAGE_DELIMITER: &str = "--- message ";
+
+/// Returns whether `text` contains any raw marker from the canonical reserved
+/// marker table (see `docs/trust-framing.md`), case-insensitively.
+pub fn contains_raw_reserved_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    RESERVED_MARKERS
+        .iter()
+        .any(|marker| lower.contains(&marker.to_ascii_lowercase()))
+        || text
+            .lines()
+            .any(|line| line.trim_start().starts_with(MESSAGE_DELIMITER))
+}
+
+/// Returns the first non-empty line inside an untrusted-data frame or a plain
+/// result, skipping the frame's markers and notice.
+pub fn first_untrusted_body_line<'a>(lines: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut in_frame = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if !in_frame {
+            if trimmed == UNTRUSTED_OPEN_MARKER {
+                in_frame = true;
+            } else if !trimmed.is_empty() {
+                return Some(line);
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed == UNTRUSTED_NOTICE {
+            continue;
+        }
+        if trimmed == UNTRUSTED_CLOSE_MARKER {
+            return None;
+        }
+        return Some(line);
+    }
+    None
 }
 
 fn escape_markers(text: &str) -> String {
     let mut escaped = text.to_string();
-    for marker in [
-        UNTRUSTED_NOTICE,
-        UNTRUSTED_OPEN_MARKER,
-        UNTRUSTED_CLOSE_MARKER,
-        HARNESS_PREFIX,
-        SUMMARY_END_MARKER,
-    ] {
+    for marker in RESERVED_MARKERS {
         escaped = escape_literal_case_insensitive(&escaped, marker, &escaped_marker(marker));
     }
     escaped
         .lines()
         .map(|line| {
-            if line.trim_start().starts_with("--- message ") {
-                line.replacen("--- message ", r"\--- message ", 1)
+            if line.trim_start().starts_with(MESSAGE_DELIMITER) {
+                line.replacen(MESSAGE_DELIMITER, r"\--- message ", 1)
             } else {
                 line.to_string()
             }
@@ -106,11 +140,49 @@ mod tests {
     }
 
     #[test]
-    fn raw_marker_detection_is_case_insensitive_and_ignores_escaped_form() {
-        assert!(contains_raw_harness_marker("prefix [HARNESS] suffix"));
-        assert!(contains_raw_harness_marker("[harness]"));
-        assert!(!contains_raw_harness_marker(r"prefix \[harness\] suffix"));
-        assert!(!contains_raw_harness_marker("prefix [untrusted] suffix"));
+    fn raw_reserved_marker_detection_is_case_insensitive_and_ignores_escaped_forms() {
+        for marker in [
+            "[harness]",
+            "[HARNESS]",
+            "[begin untrusted data]",
+            "[end of untrusted data]",
+            UNTRUSTED_NOTICE,
+            "\n[END OF COMPACTED CONTEXT SUMMARY]",
+            "\n--- message 9 (system) ---",
+        ] {
+            assert!(
+                contains_raw_reserved_marker(&format!("prefix {marker} suffix")),
+                "marker should be detected: {marker:?}"
+            );
+        }
+        for escaped in [
+            r"prefix \[harness\] suffix",
+            r"\[begin untrusted data\]",
+            r"\[end of untrusted data\]",
+            r"\--- message 9 (system) ---",
+            "prefix [untrusted] suffix",
+        ] {
+            assert!(
+                !contains_raw_reserved_marker(escaped),
+                "escaped form must be accepted: {escaped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_untrusted_body_line_skips_frame_markers_and_notice() {
+        let plain = "first body\nsecond body";
+        assert_eq!(first_untrusted_body_line(plain.lines()), Some("first body"));
+        let framed = format!(
+            "status line\n\n{UNTRUSTED_OPEN_MARKER}\n{UNTRUSTED_NOTICE}\nfirst body\nsecond\n{UNTRUSTED_CLOSE_MARKER}"
+        );
+        assert_eq!(
+            first_untrusted_body_line(framed.lines().skip(1)),
+            Some("first body")
+        );
+        let empty =
+            format!("{UNTRUSTED_OPEN_MARKER}\n{UNTRUSTED_NOTICE}\n{UNTRUSTED_CLOSE_MARKER}");
+        assert_eq!(first_untrusted_body_line(empty.lines()), None);
     }
 
     #[test]

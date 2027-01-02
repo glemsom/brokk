@@ -160,15 +160,9 @@ impl Method {
         }
     }
 
-    /// Whether a non-host caller needs explicit user confirmation for this
-    /// method.
-    ///
-    /// Host-privileged effects — launching the host browser, spending provider
-    /// budget on a subagent, and spawning/connecting host MCP servers or
-    /// calling their tools — are gated for sandbox-originated and unclassified
-    /// peers. Routine in-sandbox tooling (`skill`, `compact`, and reading an
-    /// existing subagent job) stays ungated.
-    pub fn requires_confirmation_from_sandbox(self) -> bool {
+    /// Whether a non-host (sandbox-originated or unclassified) caller needs
+    /// explicit user confirmation for this method; see `docs/architecture.md`.
+    pub fn requires_confirmation_from_non_host(self) -> bool {
         match self {
             Self::OpenInBrowser
             | Self::SubagentSpawn
@@ -251,7 +245,7 @@ mod tests {
             Method::McpDescribe,
         ] {
             assert!(
-                method.requires_confirmation_from_sandbox(),
+                method.requires_confirmation_from_non_host(),
                 "{} must be gated for sandbox callers",
                 method.name()
             );
@@ -263,14 +257,14 @@ mod tests {
             Method::Compact,
         ] {
             assert!(
-                !method.requires_confirmation_from_sandbox(),
+                !method.requires_confirmation_from_non_host(),
                 "routine {} must stay ungated",
                 method.name()
             );
         }
         let classified = Method::ALL
             .iter()
-            .filter(|method| method.requires_confirmation_from_sandbox())
+            .filter(|method| method.requires_confirmation_from_non_host())
             .count();
         assert_eq!(classified, 5, "classification must cover every method");
     }

@@ -47,14 +47,14 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (escaped failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, growth/savings/outcome arithmetic, persisted maintenance state, and pass-trigger/outcome classification with credential-redacted failure reasons; no IO or runtime orchestration |
 | `src/maintenance.rs` | single orchestration interface for context-maintenance passes across automatic, manual, and last-resort triggers: passes the policy/trigger/system into the working-context pass lifecycle, drives trim-then-compact, performs the isolated compaction summary call, accounts and emits compaction usage, emits settled notices, and shapes the classified `PassReport` |
 | `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning, and shared git-hook warning state; argv and the child `Command` are projections of it |
-| `src/git_hooks.rs` | before/after snapshots of workspace git hook machinery (`core.hooksPath`, local config includes, default and configured hook directories) and the warning diff used by `bash`/turn/trust rail |
+| `src/git_hooks.rs` | before/after snapshots of workspace git hook machinery (effective `core.hooksPath` from system/global/local/worktree config and includes, default and configured hook directories), warning diff, and shared session warning state used by `bash`/turn/trust rail |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, owner-only no-follow output capture, and git-hook change detection around each command |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth, shared provider-error snippet formatting and credential redaction |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, untrusted-data frame formatter, and raw harness-marker detection for validation |
+| `src/untrusted.rs` | shared untrusted-text escaping primitive: canonical marker table/escaped forms (see `docs/trust-framing.md`), whitespace-collapsing inline form, line-preserving block form, untrusted-data frame formatter and line parser, and raw reserved-marker detection for validation |
 | `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, forged-harness-prefix, vision-gate, provenance checks, and harness-owned replacement validation |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
@@ -72,6 +72,8 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, advisory/untrusted provenance rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
+| `src/ctl/approval.rs` | host-privileged control-plane confirmation details, gate, and approval request shapes |
+| `src/ctl/peer.rs` | kernel-backed control-plane caller origin identification and shared caller observer for the trust rail |
 | `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio and streamable-HTTP transports, JSON-RPC connection/cancellation, result normalization, startup parallel catalog probe and bounded model-facing catalog model/renderer (`catalog.rs`), list/describe projections, `McpCtl` handler, and `brokk mcp` CLI framing |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and executing the event applier's `EventEffects`). `mod tests` starts at ~line 3456; read the code above it |
@@ -88,6 +90,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
 | `src/tui/settings.rs` | settings overlay for non-secret configuration, including explicit workspace `.mcp.json` confirmation warning |
 | `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, control-plane caller posture, provenance, instructions, MCP servers, skills, face image |
+| `src/tui/approval.rs` | modal confirmation queue for host-privileged control-plane requests from non-host peers |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/pixel.rs` | pixel-chrome choreography: capabilities, resolved pixel mode, chrome and inline controllers, and the per-frame plan/revalidate/flush ordering |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1968 |
@@ -454,7 +457,7 @@ paths, the scratch directory (`tmp/`, or a parent session's scratch for
 subagents) is bound writable at `/tmp`, and the control socket is exposed on a
 non-writable parent so sandboxed clients can connect but cannot unlink or
 replace it. Main, subagent, and settings-rebuild sandbox construction all
-consume the same layout.
+consume the same layout and share the session-wide git-hook warning state.
 
 Every host-owned session-state and working-context write goes through the
 private `state_file` helpers. Atomic writes validate an existing target (a
@@ -1266,14 +1269,19 @@ impl EditValidator {
 
 `validate_decoded` rejects decoded messages containing a `Role::System` message
 whose content does not start with the `[harness]` prefix, rejects any
-system-role message whose content carries another raw `[harness]` marker
-(ASCII case-insensitive) after that leading prefix with the named
+system-role message whose content carries another raw reserved marker from the
+shared marker table (ASCII case-insensitive, including `[harness]`, frame
+markers, the untrusted notice, the summary sentinel, and line-leading
+`--- message `) after that leading prefix with the named
 `UntrustedAfterHarnessMarker` violation, and rejects image attachments when
-`vision` is false. The forged-prefix assertion is the structural enforcement of
-the trust ladder: only the escaping primitive in `src/untrusted.rs` (canonical
-marker table and escaped forms in `docs/trust-framing.md`) may place
-untrusted-derived text after a harness marker, and its escaped form
-(`\[harness\]`) remains accepted. `validate_provenance` requires the candidate
+`vision` is false. A canonical compaction summary may carry its single trailing
+raw `[end of compacted context summary]` frame terminator; any other raw
+reserved marker after its prefix is rejected. The forged-prefix assertion is
+the structural enforcement of the trust ladder: only the escaping primitive in
+`src/untrusted.rs` (canonical marker table and escaped forms in
+`docs/trust-framing.md`) may place untrusted-derived text after a harness
+marker, and its escaped forms (`\[harness\]` and the other escaped markers)
+remain accepted. `validate_provenance` requires the candidate
 user-message multiset to equal the prior one (no removals, rewrites, or
 additions), requires candidate system messages to be a sub-multiset of prior
 system messages (existing harness notes may be kept or dropped, not
@@ -1284,7 +1292,7 @@ prefix is a structural policy over decoded messages rather than a cryptographic
 boundary; the prefix-integrity assertion keeps untrusted-derived text from
 forging it. `validate_harness_replacement` is the harness-owned replacement
 path used by trim: it enforces decoded-message rules (every system message is
-`[harness]`-prefixed with no forged second marker, plus vision gating), exact
+`[harness]`-prefixed with no forged reserved marker, plus vision gating), exact
 user-message coverage, and
 symmetric tool-call/result pairing, while allowing the harness to add or
 replace its own `[harness]` notes rather than requiring them to match an
@@ -1497,27 +1505,35 @@ redirect XDG variables; it inherits the host XDG environment naturally.
 Resource limits are sandbox-owned structure (`ResourceLimits` on `Sandbox`),
 with defaults applied to every posture and a `with_resource_limits` seam for
 tests and embedders. `bash::execute` applies the derived `ResourceLimit` list
-in the existing child-setup `pre_exec` hook (with `RLIMIT_CORE` at zero),
-setting soft and hard equal so the child cannot raise a limit back up. A
+in the existing child-setup `pre_exec` hook, setting soft and hard equal so the
+child cannot raise a limit back up. `RLIMIT_CORE` is fixed at zero so a crash
+cannot spill readable memory or secrets into the writable workspace. A
 `setrlimit` failure aborts the spawn (fail closed) and is returned as a
 model-visible command-error `BashOutcome` with exit code 1, not a harness
-error; the failure is logged. The file-size limit is reported in the status
-line as `file size limit exceeded` whether the parent sees `SIGXFSZ` or the
-shell converts it to exit code 153. On hosts whose account already exceeds
-`RLIMIT_NPROC`, child setup fails closed rather than raising the limit.
+error; a dedicated child-setup status pipe distinguishes this limit-application
+failure from other spawn/exec/setup failures, which retain the harness-error
+path. The failure is logged. The file-size limit is reported in the status line
+as `file size limit exceeded` whether the parent sees `SIGXFSZ` or the shell
+converts it to exit code 153. Process-limit bites are detected from fork
+failure output, reported as `process limit exceeded` in the status line with
+exit code 1, and logged; the status line and `bash` tool description carry the
+active limits so the model and user see them at the point they bite. On hosts
+whose account already exceeds `RLIMIT_NPROC`, child setup fails closed rather
+than raising the limit.
 
 The session scratch ceiling is enforced independently of per-command limits
-because the fillable resource is the directory, not any one process: the host
-samples total regular-file bytes under the layout's scratch directory every
-25 ms while a command runs, checks again before and after execution, and on
-breach kills the process group, removes files largest-first (using
-`symlink_metadata`, never following symlinks) until the total is back under
-the cap, logs a warning with removed bytes, and reports `scratch directory
-limit exceeded` in the command status with exit code 1. Overshoot between
-samples is bounded by the poll interval and is reclaimed before the call
-returns, so the host volume is not left filled. The command status line and
-`bash` tool description carry the active limits so the model and user see them
-at the point they bite.
+because the fillable resource is the directory, not any one process: before a
+call the host snapshots pre-existing regular files under the layout's scratch
+directory, samples total regular-file bytes every 10 ms while the command runs,
+checks again after execution, and on breach kills the process group. Cleanup
+removes only command-created or command-modified files, largest-first (using
+`symlink_metadata`, never following symlinks), until the total is back under
+the cap; unchanged pre-existing shared scratch files are preserved, with the
+remaining total logged if they alone exceed the cap. Residual overshoot is
+bounded by what the command writes between samples and is reclaimed by the
+final trim, so the command cannot leave the host volume filled. The logs record
+removed bytes and the command status reports `scratch directory limit exceeded`
+with exit code 1.
 
 Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
 Keyring forwarding section below for the runtime and lifetime contract.
@@ -1640,12 +1656,18 @@ legitimate host hook editing or repository tooling.
 
 - Around every `bash` call, `src/git_hooks.rs` snapshots the workspace
   repository's hook machinery: the resolved git directory (including `.git`
-  files/`gitdir:` links and linked-worktree `commondir`), the effective local
-  `core.hooksPath` from `config`/`config.worktree` (following local
-  `include.path` entries), the default `hooks/` directory, and any directory
-  named by `core.hooksPath`. Hook entries record type, executable bit, size,
-  and content fingerprint; `.sample` files are ignored because git never
-  executes them.
+  files/`gitdir:` links and linked-worktree `commondir`), the effective
+  `core.hooksPath` resolved with git precedence from system config
+  (`/etc/gitconfig` or `GIT_CONFIG_SYSTEM`, skipped by
+  `GIT_CONFIG_NOSYSTEM`), global config (`GIT_CONFIG_GLOBAL`, or
+  `$XDG_CONFIG_HOME/git/config` and `~/.gitconfig`), local
+  `config`/`config.worktree`, and `include.path` entries, plus the default
+  `hooks/` directory and any directory named by `core.hooksPath` (including
+  pre-existing external or workspace-writable directories). Config files are
+  read as bounded regular files and parsed as text only; no git command,
+  config, FIFO, or hook is executed. Hook
+  entries record type, executable bit, size, and content fingerprint; `.sample`
+  files are ignored because git never executes them.
 - A change to either the hooks directory contents or `core.hooksPath` yields a
   `GitHookWarning` detailing the affected path(s)/config value. The snapshot is
   taken before and after each command, so host edits between commands are not
@@ -1654,10 +1676,16 @@ legitimate host hook editing or repository tooling.
   repointing `core.hooksPath` at an external directory (or planting a hook
   there). It is deliberately advisory: the host files are not blocked, and
   ordinary workspace writes and host hook edits are unaffected.
-- The warning is stored on the live `Sandbox` (shared across clones/subagents),
-  returned on `BashOutcome::git_hook_warning`, logged with `tracing::warn!`,
-  recorded as a session transcript notice plus `AgentEvent::Notice` by the turn
-  engine, and rendered on the trust rail as `GIT HOOK WARNING`.
+- The warning is stored in a session-wide `GitHookWarningState` shared across
+  `Sandbox` clones, subagents, and settings-driven sandbox rebuilds, returned
+  on `BashOutcome::git_hook_warning`, logged with `tracing::warn!`, recorded as
+  a session transcript notice plus `AgentEvent::Notice` by the turn engine, and
+  rendered on the trust rail as `GIT HOOK WARNING`. A hook planted by a
+  subagent therefore reaches the main trust rail.
+- `git_hooks.rs` owns unit tests for config parsing, includes, `.git`
+  file/gitdir resolution, linked-worktree `commondir`, hooks-path resolution,
+  global/system config precedence, and detection of a hook planted in an
+  effective global hooks directory.
 
 ### Keyring forwarding (opt-in)
 
@@ -1802,13 +1830,17 @@ tolerated as `""`; `TranscriptEvent::ToolCall.description` also defaults to
 Child setup applies the sandbox's resource limits after process-group setup
 and `PR_SET_NO_NEW_PRIVS`: `apply_child_limits` issues each `setrlimit` with
 soft equal to hard and returns an error if any fails, which makes the spawn
-fail closed. A spawn/setup failure is converted into an inline command-error
-`BashOutcome` (exit code `LIMIT_EXIT_CODE`, `error:` text, logged) so the model
-sees a failed tool call rather than a harness crash. The session scratch
-ceiling is host-monitored during execution (25 ms polling) and checked
-before/after each call; exceeding it kills the process group, trims regular
-files largest-first without following symlinks, logs a warning, and reports
-`scratch directory limit exceeded` in the status line.
+fail closed. Only a limit-application failure is converted into an inline
+command-error `BashOutcome` (exit code `LIMIT_EXIT_CODE`, `error:` text,
+logged) so the model sees a failed tool call rather than a harness crash;
+other spawn/exec/setup failures retain the pre-existing `Err` path. The session
+scratch ceiling is host-monitored during execution (10 ms polling) and checked
+after each call against a pre-call snapshot; exceeding it kills the process
+group, trims only command-created or command-modified regular files
+largest-first without following symlinks (preserving unchanged pre-existing
+shared files), logs a warning, and reports `scratch directory limit exceeded`
+in the status line. Fork-failure output from the child is reported as
+`process limit exceeded`.
 
 Output capture lands at `<session>/output/<seq>.log` through hardened host
 state writes: the output root is validated as a real owner-owned directory
@@ -2172,7 +2204,7 @@ tool pairs collapse to one `[harness]` system stub carrying tool name,
 command/argument summary, exit/failure classification, and one-line error;
 every tool-derived field is escaped through `untrusted::escape_inline`
 (canonical marker table and escaped forms in `docs/trust-framing.md`) so tool
-output cannot forge additional harness markers after the leading prefix;
+output cannot forge additional reserved markers after the leading prefix;
 oversized successful old tool results become a bounded head/tail excerpt plus a
 pointer to the pre-trim archive. User messages, assistant final text, harness
 notes, active skill/capability contracts (identified by harness-owned
@@ -3953,8 +3985,9 @@ cannot cover it.
   the 32 KiB instructions/skills cap) produces the `## MCP servers` section for
   the main runtime initial context: invocation guidance (`brokk mcp call
   <server> <tool>`, JSON stdin, `describe` for schemas, `list` for the current
-  view), the untrusted-description/result trust reminder pointing at the
-  canonical untrusted-data frame convention (`docs/trust-framing.md`), one
+  view), a compact reminder that results are untrusted data with a pointer to
+  the canonical frame convention (`docs/trust-framing.md`) kept within the old
+  guidance byte budget so adding it does not displace rendered tools, one
   `- name (provenance): available|unavailable — reason` line per server (a
   shadowed workspace collision adds both the marked user line and the explicit
   unavailable workspace line), and `tool(arg, optional?) — description` lines
@@ -4162,7 +4195,10 @@ cannot cover it.
   catalog updated:` note appended at turn boundaries without rewriting the
   system prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
   parallel `[harness] MCP catalog updated:` note with the same
-  normalization/empty-state rules. An explicit skill refresh updates
+  normalization/empty-state rules. Both escape their catalog body through
+  `untrusted::escape_block` so workspace skill or MCP description text cannot
+  place reserved markers after the leading harness prefix. An explicit skill
+  refresh updates
   every live runtime's (main and subagent) pending skills catalog via
   `set_skill_catalog`; host MCP refreshes update every live runtime via
   `set_mcp_catalog`. Neither rewrites or pushes the system prompt; new turns
@@ -4450,11 +4486,15 @@ busy glow.
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap), git-hook
   detection for planted hooks and external `core.hooksPath` repointing
   (including real bwrap smoke where user namespaces are available and
-  non-warning checks for ordinary writes and host hook edits), plus resource
-  limits: child-setup rejects an unappliable `setrlimit` and reports it as a
-  model-visible command error, process/file-size ceilings apply in the child,
-  scratch ceiling is monitored, stopped, trimmed to the cap and reported, and
-  real-bwrap smoke coverage for file-size and scratch limits.
+  non-warning checks for ordinary writes and host hook edits), shared
+  subagent-to-main hook warning state, global/system config resolution and
+  includes, plus resource limits: child-setup rejects an unappliable
+  `setrlimit` and reports it as a model-visible command error, process/file-size
+  ceilings apply in the child, process-storm fork failures are reported as a
+  process-limit bite (including real-bwrap attack coverage where namespaces are
+  available), scratch ceiling is monitored, stopped, trimmed to command-created
+  files with pre-existing shared files preserved, reported, and covered by
+  real-bwrap smoke tests.
 - sandbox argv and real bwrap runs where available, including session-layout
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under

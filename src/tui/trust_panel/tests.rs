@@ -1445,9 +1445,11 @@ fn with_control_plane(origin: PeerOrigin, method: Option<Method>) -> TrustInfo {
     let mut info = populated();
     let mut posture = ControlPlanePosture {
         last: Some(ControlPlaneCaller {
-            origin,
-            pid: Some(4321),
-            uid: 1000,
+            identity: crate::ctl::PeerIdentity {
+                origin,
+                pid: Some(4321),
+                uid: 1000,
+            },
             method,
         }),
         ..ControlPlanePosture::default()
