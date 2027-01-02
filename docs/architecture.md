@@ -1567,8 +1567,9 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - Creating keys (`ssh-keygen`) must happen outside the sandbox.
 - `sandbox.hide_ssh_keys = false` restores the old behavior — `~/.ssh` bound
   as before, private keys readable — as an escape hatch. Hiding also steps
-  aside when a configured writable path covers `~/.ssh` (a writable bind there
-  would hand the keys back) or when the host `HOME` is missing, relative, or
+  aside when a configured writable path covers `~/.ssh` or lies inside it (a
+  covering bind shadows the tmpfs; a bind inside it lands over the tmpfs and
+  re-exposes the keys), or when the host `HOME` is missing, relative, or
   otherwise unusable, so there is no path a tmpfs could cover.
 - A bypass of requested hiding is reported as an `SshKeyHidingWarning`
   (`WritablePath(path)` or `UnusableHome`): sandbox construction logs
@@ -4286,7 +4287,8 @@ busy glow.
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
   `/tmp` while ordinary writable order stays workspace/extras then `/tmp`),
   and SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
-  unusable `HOME`.
+  descendants (checked in both directions) or unusable `HOME`, with the trust
+  rail's live warning agreeing with the sandbox's hiding posture.
 - hardened host state writes (`tests/state_writes.rs` plus working-context,
   session, bash, attachment, and MCP tests): owner-only `0600` creation, no
   temp artifacts, symlink and non-regular target refusal without touching

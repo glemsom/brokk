@@ -183,8 +183,9 @@ impl std::fmt::Display for Posture {
 /// Why requested SSH key hiding could not be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshKeyHidingWarning {
-    /// A configured writable path covers `~/.ssh`, so a tmpfs there would be
-    /// shadowed by the writable bind and hand the private keys back.
+    /// A configured writable path covers `~/.ssh` or lies inside it, so the
+    /// writable bind would shadow the tmpfs or land over it and hand the
+    /// private keys back.
     WritablePath(PathBuf),
     /// The host `HOME` is missing, relative, or otherwise unusable, so no
     /// `~/.ssh` directory could be named for a tmpfs.
@@ -196,7 +197,7 @@ impl std::fmt::Display for SshKeyHidingWarning {
         match self {
             Self::WritablePath(path) => write!(
                 f,
-                "SSH key hiding bypassed: writable path {} covers ~/.ssh; private keys are exposed to the sandbox",
+                "SSH key hiding bypassed: writable path {} covers or lies inside ~/.ssh; private keys are exposed to the sandbox",
                 path.display()
             ),
             Self::UnusableHome => f.write_str(
@@ -415,6 +416,32 @@ impl Sandbox {
             host,
             Path::new(HOST_ETC_SSH_DIR),
             host_ssh_dir.as_deref(),
+        )
+    }
+
+    /// Builds a sandbox with an injected host environment and SSH sources for
+    /// tests outside this module that need a controlled `HOME`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_test_host(
+        config: &Config,
+        workspace: &Path,
+        layout: &SessionLayout,
+        posture: Posture,
+        brokk_exe: &Path,
+        host: &HashMap<OsString, OsString>,
+        host_etc_ssh: &Path,
+        host_ssh_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::build_with_etc_ssh(
+            config,
+            workspace,
+            layout,
+            posture,
+            brokk_exe,
+            host,
+            host_etc_ssh,
+            host_ssh_dir,
         )
     }
 
@@ -1295,9 +1322,10 @@ enum SshHidingDecision {
 ///
 /// Hiding applies to the bubblewrap posture only, needs an absolute host `HOME`
 /// (a relative one names no directory a tmpfs can cover), and yields to a
-/// configured writable path over `~/.ssh`: binding that directory writable
-/// would hand the keys back. Only an explicit hiding request that cannot apply
-/// is a bypass; the unsafe posture and `hide_ssh_keys = false` are not.
+/// configured writable path that overlaps `~/.ssh` in either direction: a
+/// covering bind shadows the tmpfs, and a bind inside it lands over the tmpfs
+/// and re-exposes the material. Only an explicit hiding request that cannot
+/// apply is a bypass; the unsafe posture and `hide_ssh_keys = false` are not.
 fn ssh_hiding_decision(
     posture: Posture,
     config: &Config,
@@ -1314,7 +1342,7 @@ fn ssh_hiding_decision(
     if let Some(path) = writable
         .all()
         .into_iter()
-        .find(|path| target.starts_with(path))
+        .find(|path| target.starts_with(path) || path.starts_with(&target))
     {
         return SshHidingDecision::Bypassed(SshKeyHidingWarning::WritablePath(path.to_path_buf()));
     }
