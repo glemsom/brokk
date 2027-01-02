@@ -28,8 +28,9 @@ expression: text
                                                   ││⚠ SSH key hiding bypassed:││
                                                   ││  writable path           ││
                                                   ││  /home/user/.ssh covers  ││
-                                                  ││  ~/.ssh; private keys are││
-                                                  ││  exposed to the sandbox  ││
+                                                  ││  or lies inside ~/.ssh;  ││
+                                                  ││  private keys are exposed││
+                                                  ││  to the sandbox          ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ TELEMETRY · main ────────╮│
@@ -61,7 +62,6 @@ expression: text
                                                   ││review [U]                ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
-                                                  │                            │
                                                   │                            │
                                                   │                            │
                                                   │                            │
