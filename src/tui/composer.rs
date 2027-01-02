@@ -26,6 +26,9 @@ pub struct Composer {
     recall_index: isize,
     /// Composer text captured when a recall began, restored on the way back.
     recall_draft: Option<String>,
+    /// Set once the displayed entry is edited; a dirty recall stops paging
+    /// until the buffer is swapped for another entry or cleared.
+    recall_dirty: bool,
 }
 
 impl Composer {
@@ -68,6 +71,7 @@ impl Composer {
             history: PromptHistory::default(),
             recall_index: 0,
             recall_draft: None,
+            recall_dirty: false,
         }
     }
 
@@ -88,12 +92,14 @@ impl Composer {
         let mut composer = Self::with_text(text);
         composer.recall_index = 0;
         composer.recall_draft = None;
+        composer.recall_dirty = false;
         composer.history = PromptHistory::for_test(entries);
         composer
     }
 
     /// Replaces the composer contents (skill picker completion).
     pub fn set_text(&mut self, text: &str) {
+        self.leave_recall();
         self.textarea = Self::blank_textarea();
         self.textarea.insert_str(text);
     }
@@ -101,8 +107,9 @@ impl Composer {
     /// Handles one key event.
     ///
     /// Shift+Enter inserts a newline; Enter submits and clears the composer.
-    /// Up/Down walk prompt history only at the buffer boundary (cursor at the
-    /// first/last position); elsewhere they move the textarea cursor.
+    /// Up/Down walk prompt history whenever a clean recall is displayed, or from
+    /// a fresh draft whose caret sits at either end of the buffer; mid-buffer
+    /// they move the textarea cursor line-wise instead.
     pub fn handle_key(&mut self, key: KeyEvent) -> ComposerAction {
         if key.kind == KeyEventKind::Release {
             return ComposerAction::Handled;
@@ -110,23 +117,63 @@ impl Composer {
 
         if key.code == KeyCode::Enter {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.mark_recall_dirty();
                 self.textarea.insert_newline();
                 return ComposerAction::Handled;
             }
             return ComposerAction::Submit(self.take_text());
         }
 
-        if key.code == KeyCode::Up && self.at_buffer_start() {
-            self.recall_older();
-            return ComposerAction::Handled;
-        }
-        if key.code == KeyCode::Down && self.at_buffer_end() {
-            self.recall_newer();
-            return ComposerAction::Handled;
+        let recalling = self.recall_index < 0 && !self.recall_dirty;
+        match key.code {
+            KeyCode::Up if recalling || self.can_start_recall() => {
+                self.recall_older();
+                return ComposerAction::Handled;
+            }
+            KeyCode::Down if recalling || self.can_start_recall() => {
+                self.recall_newer();
+                return ComposerAction::Handled;
+            }
+            _ => {}
         }
 
+        if self.textarea_will_edit(&key) {
+            self.mark_recall_dirty();
+        }
         self.textarea.input(Input::from(key));
         ComposerAction::Handled
+    }
+
+    /// Whether the textarea would change its buffer for `key`.
+    ///
+    /// Caret-only keys (arrows, Home/End, PageUp/Down, Esc) must not dirty the
+    /// displayed entry, or paging history would stop the moment the user walks
+    /// the recalled text. Everything else is treated as an edit: the exact
+    /// binding table is the textarea's business, and a shortcut misjudged as an
+    /// edit only costs one extra Up press.
+    fn textarea_will_edit(&self, key: &KeyEvent) -> bool {
+        !matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Esc
+                | KeyCode::BackTab
+        )
+    }
+
+    /// Whether a fresh draft may begin a recall: the caret is at one of the two
+    /// buffer boundaries and there is an entry to show, so the key is not a
+    /// silent no-op for an empty history.
+    fn can_start_recall(&self) -> bool {
+        self.recall_index == 0
+            && !self.history.entries().is_empty()
+            && (self.at_buffer_start() || self.at_buffer_end())
     }
 
     /// Whether the cursor sits at buffer offset 0 (first line, column 0).
@@ -148,16 +195,19 @@ impl Composer {
         row == last_row && column == last_column
     }
 
-    /// Steps toward the oldest entry; refuses to jump over mid-recall edits
-    /// (text that differs from the entry currently displayed).
+    /// A recalled entry that differs from the buffer can no longer page.
+    fn mark_recall_dirty(&mut self) {
+        if self.recall_index < 0 {
+            self.recall_dirty = true;
+        }
+    }
+
+    /// Steps toward the oldest entry; paging stops at the oldest one.
     fn recall_older(&mut self) {
         let Some(oldest_index) = self.oldest_index() else {
             return;
         };
         if self.recall_index <= oldest_index {
-            return;
-        }
-        if self.recall_index < 0 && self.text_modified_during_recall() {
             return;
         }
         if self.recall_index == 0 {
@@ -206,22 +256,23 @@ impl Composer {
         Some(entry)
     }
 
-    /// Whether the composer text differs from the entry currently displayed,
-    /// meaning the user edited mid-recall.
-    fn text_modified_during_recall(&self) -> bool {
-        self.entry_at(self.recall_index) != Some(self.text().as_str())
-    }
-
     fn set_recall_text(&mut self, text: &str) {
+        self.recall_dirty = false;
         self.textarea = Self::blank_textarea();
         self.textarea.insert_str(text);
+    }
+
+    /// Drops recall state, leaving the current text in place as the draft.
+    fn leave_recall(&mut self) {
+        self.recall_index = 0;
+        self.recall_draft = None;
+        self.recall_dirty = false;
     }
 
     /// Records `text` in history and resets the recall cursor, called by the
     /// owner after every submit (queued prompts bypass `handle_key`).
     pub fn record_submit(&mut self, text: &str) {
-        self.recall_index = 0;
-        self.recall_draft = None;
+        self.leave_recall();
         if text.is_empty() {
             return;
         }
@@ -230,7 +281,11 @@ impl Composer {
         }
     }
 
+    /// Inserts pasted text (bracketed paste and clipboard actions bypass keys).
     pub fn insert_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.mark_recall_dirty();
+        }
         self.textarea.insert_str(text);
     }
 
@@ -271,8 +326,7 @@ impl Composer {
     pub fn take_text(&mut self) -> String {
         let text = self.text();
         self.textarea = Self::blank_textarea();
-        self.recall_index = 0;
-        self.recall_draft = None;
+        self.leave_recall();
         text
     }
 
@@ -483,6 +537,122 @@ mod tests {
         composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
 
         assert_eq!(composer.text(), "newest edited");
+    }
+
+    #[test]
+    fn up_twice_pages_from_the_newest_to_the_older_entry() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "older");
+    }
+
+    #[test]
+    fn a_clean_recall_pages_even_when_the_caret_left_the_end_of_the_buffer() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.textarea.move_cursor(CursorMove::Head);
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "older");
+    }
+
+    #[test]
+    fn the_caret_sits_at_the_end_of_a_recalled_entry() {
+        let mut composer = Composer::for_recall_test("", vec!["newest".into()]);
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.cursor(), (0, 6));
+    }
+
+    #[test]
+    fn up_from_a_typed_draft_recalls_and_down_restores_it() {
+        let mut composer =
+            Composer::for_recall_test("draft", vec!["older".into(), "newest".into()]);
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(composer.text(), "newest");
+
+        composer.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "draft");
+    }
+
+    #[test]
+    fn down_restores_a_multiline_draft_with_trailing_whitespace() {
+        let draft = "first line\nsecond line  ";
+        let mut composer = Composer::for_recall_test(draft, vec!["newest".into()]);
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(composer.text(), "newest");
+
+        composer.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), draft);
+    }
+
+    #[test]
+    fn up_at_the_oldest_entry_is_a_no_op() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "older");
+    }
+
+    #[test]
+    fn up_pages_past_a_multiline_recall_without_moving_the_caret() {
+        let mut composer =
+            Composer::for_recall_test("", vec!["first\nsecond".into(), "newest".into()]);
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "first\nsecond");
+        assert_eq!(composer.cursor(), (1, 6));
+    }
+
+    #[test]
+    fn editing_a_recall_stops_paging_in_both_directions() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.textarea.insert_char(' ');
+        type_text(&mut composer, "edited");
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "newest edited");
+    }
+
+    #[test]
+    fn a_shortcut_edit_of_a_recall_stops_paging() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        // Ctrl+K kills to end of line through the textarea binding table, which
+        // `textarea_will_edit` classifies as an edit without knowing the keymap.
+        composer.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "newest");
+    }
+
+    #[test]
+    fn a_pasted_edit_of_a_recall_stops_paging() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.insert_text("!");
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "newest!");
     }
 
     #[test]
