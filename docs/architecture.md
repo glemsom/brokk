@@ -1385,6 +1385,9 @@ impl Sandbox {
     pub fn writable(&self) -> &WritablePaths;
     pub fn tmp_source(&self) -> &Path;                  // host source bound at /tmp
     pub fn tmp_env(&self) -> &Path;                     // /tmp/<session-dir-basename>
+    pub fn resource_limits(&self) -> &ResourceLimits;
+    pub fn child_limits(&self) -> &[ResourceLimit];
+    pub fn with_resource_limits(&self, limits: ResourceLimits) -> Self;
     pub fn describe_paths(&self) -> String;
     pub fn share_net(&self) -> bool;                 // currently always true
     pub fn brokk_exe(&self) -> &Path;
@@ -1404,6 +1407,20 @@ pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh"; // shadow copy of host /etc
 pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
 pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
+
+pub const DEFAULT_MAX_PROCESSES: u64 = 4_096;          // RLIMIT_NPROC
+pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024; // RLIMIT_FSIZE
+pub const DEFAULT_SCRATCH_LIMIT_BYTES: u64 = 512 * 1024 * 1024; // session scratch
+
+pub struct ResourceLimit { pub resource: libc::__rlimit_resource_t, pub soft: u64, pub hard: u64 }
+pub struct ResourceLimits {
+    pub max_processes: u64,
+    pub max_file_size_bytes: u64,
+    pub scratch_bytes: u64,
+}
+impl ResourceLimits {
+    pub fn child_limits(&self) -> Vec<ResourceLimit>;
+}
 ```
 
 Sandbox construction consumes the session's `SessionLayout` as its single
@@ -1464,6 +1481,31 @@ instead: that variable is not redirected, and an explicit host value is
 forwarded to the sandbox so tools use the path the user made writable (for
 example `~/.cache` for persistent Cargo builds). The unsafe posture does not
 redirect XDG variables; it inherits the host XDG environment naturally.
+
+Resource limits are sandbox-owned structure (`ResourceLimits` on `Sandbox`),
+with defaults applied to every posture and a `with_resource_limits` seam for
+tests and embedders. `bash::execute` applies the derived `ResourceLimit` list
+in the existing child-setup `pre_exec` hook (with `RLIMIT_CORE` at zero),
+setting soft and hard equal so the child cannot raise a limit back up. A
+`setrlimit` failure aborts the spawn (fail closed) and is returned as a
+model-visible command-error `BashOutcome` with exit code 1, not a harness
+error; the failure is logged. The file-size limit is reported in the status
+line as `file size limit exceeded` whether the parent sees `SIGXFSZ` or the
+shell converts it to exit code 153. On hosts whose account already exceeds
+`RLIMIT_NPROC`, child setup fails closed rather than raising the limit.
+
+The session scratch ceiling is enforced independently of per-command limits
+because the fillable resource is the directory, not any one process: the host
+samples total regular-file bytes under the layout's scratch directory every
+25 ms while a command runs, checks again before and after execution, and on
+breach kills the process group, removes files largest-first (using
+`symlink_metadata`, never following symlinks) until the total is back under
+the cap, logs a warning with removed bytes, and reports `scratch directory
+limit exceeded` in the command status with exit code 1. Overshoot between
+samples is bounded by the poll interval and is reclaimed before the call
+returns, so the host volume is not left filled. The command status line and
+`bash` tool description carry the active limits so the model and user see them
+at the point they bite.
 
 Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
 Keyring forwarding section below for the runtime and lifetime contract.
@@ -1694,14 +1736,30 @@ pub fn format_elapsed(elapsed: Duration) -> String;
 pub const INLINE_CAP_BYTES: usize = 32 * 1024;
 pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
+pub const LIMIT_EXIT_CODE: i32 = 1;
+
+pub fn apply_child_limits(limits: &[ResourceLimit]) -> std::io::Result<()>;
 ```
 
 The `bash` tool schema requires `description` and carries the writing guidance:
 one plain-language sentence in the user's language and active voice, ~5-10
 words, saying what the command does without echoing flags, paths, or command
-text, with worked examples. Missing model descriptions are tolerated as `""`;
-`TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
-transcripts deserialize.
+text, with worked examples. Its tool description also states the resource
+limits (4,096 processes, 256 MiB per file, 512 MiB shared scratch) so the model
+knows the ceilings before a command hits them. Missing model descriptions are
+tolerated as `""`; `TranscriptEvent::ToolCall.description` also defaults to
+`""` so pre-description transcripts deserialize.
+
+Child setup applies the sandbox's resource limits after process-group setup
+and `PR_SET_NO_NEW_PRIVS`: `apply_child_limits` issues each `setrlimit` with
+soft equal to hard and returns an error if any fails, which makes the spawn
+fail closed. A spawn/setup failure is converted into an inline command-error
+`BashOutcome` (exit code `LIMIT_EXIT_CODE`, `error:` text, logged) so the model
+sees a failed tool call rather than a harness crash. The session scratch
+ceiling is host-monitored during execution (25 ms polling) and checked
+before/after each call; exceeding it kills the process group, trims regular
+files largest-first without following symlinks, logs a warning, and reports
+`scratch directory limit exceeded` in the status line.
 
 Output capture lands at `<session>/output/<seq>.log` through hardened host
 state writes: the output root is validated as a real owner-owned directory
@@ -4266,7 +4324,11 @@ busy glow.
   refusal containment, timeout and client-kill cancellation, SSE
   `tools/list_changed` delivery, server-request decline, and HTTP config
   validation naming the offending server.
-- bash execution/output capture (inline boundary, pointer, 64 MiB cap).
+- bash execution/output capture (inline boundary, pointer, 64 MiB cap), plus
+  resource limits: child-setup rejects an unappliable `setrlimit` and reports
+  it as a model-visible command error, process/file-size ceilings apply in the
+  child, scratch ceiling is monitored, stopped, trimmed to the cap and
+  reported, and real-bwrap smoke coverage for file-size and scratch limits.
 - sandbox argv and real bwrap runs where available, including session-layout
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
