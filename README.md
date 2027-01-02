@@ -545,9 +545,10 @@ skipped. Set `sandbox.shadow_ssh_config = false` to disable the copy.
 `sandbox.hide_ssh_keys` is on by default (see
 [ADR-0003](docs/adr/0003-hide-ssh-keys-from-sandbox.md)). Bubblewrap mounts a
 tmpfs over `$HOME/.ssh` so private keys do not exist inside the sandbox, then
-shadows only the non-secret files ssh needs — `config`, `known_hosts`, and
-`*.pub` public keys — read-only over it. Creating or copying keys must happen
-outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
+shadows only the non-secret regular files ssh needs — `config`,
+`known_hosts`, and `*.pub` public keys — read-only over it. Symlinked and other
+non-regular `~/.ssh` entries are skipped, never copied through. Creating or
+copying keys must happen outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
 false`. If hiding is requested but cannot apply because a configured writable
 path covers `~/.ssh` or host `HOME` is unusable, Brokk logs a warning at
 startup and shows an `SSH KEY WARNING` card in the trust rail instead of

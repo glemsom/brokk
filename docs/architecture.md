@@ -1519,9 +1519,9 @@ with "Bad owner or permissions". The fix is a shadow copy, not an env var:
 - At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
   `shadow-etc-ssh` under the private session directory as the user, then the
   copy is bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is
-  not bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
-  `*.pub` shadowed read-only over it (SSH key hiding below), so ssh works as if
-  the user were running it.
+  not bound as-is: it is covered by a tmpfs with regular non-symlinked
+  `config`, `known_hosts`, and `*.pub` files shadowed read-only over it (SSH
+  key hiding below), so ssh works as if the user were running it.
 - Only client-side config is copied; `ssh_host_*key` files are skipped
   (unreadable and unused by a client). Symlinks are materialized as regular
   files — ssh `lstat`s config files and rejects ones it does not own, and the
@@ -1548,8 +1548,12 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - The non-secret files ssh needs are shadowed read-only over the tmpfs, using
   the same private session-directory shadow area and construction-time copy as
   `shadow-etc-ssh`: `~/.ssh/config`, `~/.ssh/known_hosts`, and `*.pub` public
-  keys. Public keys are kept deliberately: they are public by definition and
-  needed for commit signing.
+  keys. Only genuine regular files are copied: entry safety is decided with
+  `lstat` and the copy opens the source with `O_NOFOLLOW`, so symlinked and
+  other non-regular entries are skipped even when named like a safe SSH file.
+  (This differs from `/etc/ssh`, where symlinks are deliberately materialized.)
+  Public keys are kept deliberately: they are public by definition and needed
+  for commit signing.
 - The rationale is the division of labor with SSH-agent forwarding: the agent
   provides authentication as a signing oracle that never exposes key bytes.
   With hiding on, an injected or prompt-compromised agent can still USE the
@@ -4271,8 +4275,9 @@ busy glow.
   containment (private session root masked, artifact roots read-only, socket
   inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
   `/tmp` while ordinary writable order stays workspace/extras then `/tmp`),
-  and SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
-  unusable `HOME`.
+  SSH key-hiding bypass warnings for writable `~/.ssh` coverage or unusable
+  `HOME`, and refusal of symlinked or non-regular entries in the `~/.ssh`
+  shadow (both shadow contents and a real-sandbox read probe).
 - hardened host state writes (`tests/state_writes.rs` plus working-context,
   session, bash, attachment, and MCP tests): owner-only `0600` creation, no
   temp artifacts, symlink and non-regular target refusal without touching
