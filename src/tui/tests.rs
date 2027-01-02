@@ -76,6 +76,7 @@ fn fixed_deps() -> TuiDeps {
         mcp_catalog_updates: None,
         config_path: None,
         resume: false,
+        control_plane: crate::ctl::ControlPlaneObserver::new(),
     }
 }
 
@@ -198,6 +199,7 @@ fn resumed_deps(session: &crate::session::Session, workspace: &std::path::Path) 
         mcp_catalog_updates: None,
         config_path: None,
         resume: true,
+        control_plane: crate::ctl::ControlPlaneObserver::new(),
     }
 }
 
@@ -275,6 +277,7 @@ fn app_with_fixture_skill() -> App {
         mcp_catalog_updates: None,
         config_path: None,
         resume: false,
+        control_plane: crate::ctl::ControlPlaneObserver::new(),
     })
 }
 
@@ -325,6 +328,7 @@ fn app_with_override_skill() -> App {
         mcp_catalog_updates: None,
         config_path: None,
         resume: false,
+        control_plane: crate::ctl::ControlPlaneObserver::new(),
     })
 }
 
@@ -11638,6 +11642,7 @@ async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refre
         mcp_catalog_updates: None,
         config_path: Some(root.join("config.toml")),
         resume: false,
+        control_plane: crate::ctl::ControlPlaneObserver::new(),
     });
     let provider = RequestRecordingProvider::new();
     let factory_provider = provider.clone();

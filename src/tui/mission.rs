@@ -649,6 +649,7 @@ mod tests {
             mcp_catalog_updates: None,
             config_path: None,
             resume: false,
+            control_plane: crate::ctl::ControlPlaneObserver::new(),
         }
     }
 

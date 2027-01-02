@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::graphics::{RailCard, Rgba};
 use super::tab_session::TabTelemetry;
 use super::theme;
+use crate::ctl::{ControlPlanePosture, Method, PeerOrigin};
 use crate::git_hooks::GitHookWarning;
 use crate::instructions::{InstructionSet, InstructionSource};
 use crate::mcp::catalog::{one_line, truncate_chars, MAX_REASON_CHARS};
@@ -22,6 +23,7 @@ use crate::sandbox::SshKeyHidingWarning;
 pub const KEY_POSTURE: &str = "rail:posture";
 pub const KEY_SSH_WARNING: &str = "rail:ssh_warning";
 pub const KEY_GIT_HOOK_WARNING: &str = "rail:git_hook_warning";
+pub const KEY_CONTROL: &str = "rail:control";
 pub const KEY_TELEMETRY: &str = "rail:telemetry";
 pub const KEY_PROVENANCE: &str = "rail:provenance";
 pub const KEY_INSTRUCTIONS: &str = "rail:instructions";
@@ -129,6 +131,16 @@ fn provenance_accent(healthy: bool) -> Color {
     }
 }
 
+/// Control-plane card accent: neutral for host callers, warning for
+/// sandbox-originated or unclassified peers.
+fn control_plane_accent(info: &TrustInfo) -> Option<Color> {
+    let last = info.control_plane.last.as_ref()?;
+    Some(match last.origin {
+        PeerOrigin::Host => theme::ACCENT_DIM,
+        PeerOrigin::Sandbox | PeerOrigin::Unknown => theme::WARN,
+    })
+}
+
 /// MCP card accent: amber when any server is untrusted or unavailable, a
 /// muted accent while a newly resolved server has not been probed, and green
 /// when every configured server is a trusted available user server.
@@ -181,6 +193,8 @@ pub struct TrustInfo {
     pub writable_paths: Vec<PathBuf>,
     /// Active-tab telemetry, provenance, and invoked skills.
     pub telemetry: TabTelemetry,
+    /// Latest accepted control-plane caller; empty hides the card.
+    pub control_plane: ControlPlanePosture,
 }
 
 impl TrustInfo {
@@ -462,6 +476,29 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
         }
     }
 
+    // Control-plane caller posture: shown once any caller has been recorded so
+    // empty/observed fixtures do not churn the rail until there is something to
+    // report. Sized to its content and dropped only when no room remains.
+    if info.control_plane.last.is_some() {
+        let inner_width = remaining.width.saturating_sub(2).max(1);
+        let content_lines = control_plane_lines(info, inner_width).len().max(1) as u16;
+        let desired_height = content_lines.saturating_add(2);
+        let gap_after = u16::from(!compact);
+        let available = remaining.height.saturating_sub(gap_after);
+        if available >= 3 {
+            let height = desired_height.min(available);
+            let area = take(&mut remaining, height);
+            plan.cards.push(RailCard {
+                key: KEY_CONTROL,
+                rect: area,
+                accent: accent(control_plane_accent(info).unwrap_or(theme::ACCENT_DIM)),
+            });
+            if !compact {
+                gap(&mut remaining);
+            }
+        }
+    }
+
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = match size {
         RailSize::Compact => 5,
@@ -649,6 +686,9 @@ pub fn render(
     if let Some(area) = plan.card(KEY_GIT_HOOK_WARNING) {
         render_git_hook_warning(frame, area, info, pixel_chrome);
     }
+    if let Some(area) = plan.card(KEY_CONTROL) {
+        render_control_plane(frame, area, info, pixel_chrome);
+    }
     if let Some(area) = plan.card(KEY_TELEMETRY) {
         render_metrics(frame, area, info, plan.telemetry_layout, pixel_chrome);
     }
@@ -793,6 +833,63 @@ fn render_git_hook_warning(
     }
     let inner = section_header(frame, area, "GIT HOOK WARNING", theme::WARN, pixel_chrome);
     let lines = git_hook_warning_lines(info, inner.width);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
+        inner,
+    );
+}
+
+fn control_plane_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let Some(last) = &info.control_plane.last else {
+        return Vec::new();
+    };
+    let color = control_plane_accent(info).unwrap_or(theme::ACCENT_DIM);
+    let origin_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let method = last.method.map(Method::name).unwrap_or("—");
+    let mut parts = Vec::new();
+    if info.control_plane.sandbox_calls > 0 {
+        parts.push(format!("sandbox {}", info.control_plane.sandbox_calls));
+    }
+    if info.control_plane.unknown_calls > 0 {
+        parts.push(format!("unknown {}", info.control_plane.unknown_calls));
+    }
+    if info.control_plane.host_calls > 0 {
+        parts.push(format!("host {}", info.control_plane.host_calls));
+    }
+    let counts = if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    vec![
+        Line::from(vec![
+            Span::styled("Caller  ", theme::muted()),
+            Span::styled(last.origin.label().to_string(), origin_style),
+        ]),
+        Line::from(vec![
+            Span::styled("Method  ", theme::muted()),
+            Span::styled(
+                ellipsize(method, width.saturating_sub(8).max(1)),
+                theme::text(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Calls   ", theme::muted()),
+            Span::styled(
+                ellipsize(&counts, width.saturating_sub(8).max(1)),
+                theme::text(),
+            ),
+        ]),
+    ]
+}
+
+fn render_control_plane(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
+    if area.height < 3 {
+        return;
+    }
+    let color = control_plane_accent(info).unwrap_or(theme::ACCENT_DIM);
+    let inner = section_header(frame, area, "CONTROL PLANE", color, pixel_chrome);
+    let lines = control_plane_lines(info, inner.width);
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
         inner,
