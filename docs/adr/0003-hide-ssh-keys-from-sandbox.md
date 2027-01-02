@@ -70,10 +70,12 @@ either being mandatory.
   material is hidden.
 - `sandbox.hide_ssh_keys = false` restores the pre-change behavior for users
   who depend on the old layout.
-- When hiding is requested but bypassed (a writable path covers `~/.ssh`, or
-  host `HOME` is unusable), Brokk logs a warning at startup and surfaces it in
-  the trust rail's `SSH KEY WARNING` card, without changing the on-by-default
-  requirement.
+- When hiding is requested but bypassed (a writable path covers `~/.ssh` or
+  lies inside it, or host `HOME` is unusable), Brokk logs a warning at startup
+  and surfaces it in the trust rail's `SSH KEY WARNING` card, naming the
+  offending path, without changing the on-by-default requirement. A path inside
+  `~/.ssh` is a bypass too: its bind would land over the covering tmpfs and
+  re-expose the keys.
 - The unsafe posture is unchanged: no binds, host environment inherited.
 - SSH-agent forwarding remains the sole in-sandbox path to key material, and
   its fail-closed validation contract now carries the exfiltration guarantee,

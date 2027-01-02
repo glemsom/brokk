@@ -242,9 +242,10 @@ servers) in the healthy green accent, while `[W]` marks workspace/repository
 content (`AGENTS.md`/`CLAUDE.md`, workspace skills, and workspace `.mcp.json`
 servers) in the warning amber accent. Workspace content is untrusted
 repository input. When SSH key hiding is requested but bypassed (a writable
-path covers `~/.ssh`, or host `HOME` is unusable), an `SSH KEY WARNING` card
-appears directly below the posture card. CLI listings, JSON output, and the
-model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
+path covers `~/.ssh` or lies inside it, or host `HOME` is unusable), an
+`SSH KEY WARNING` card appears directly below the posture card. CLI listings,
+JSON output, and the model-facing context keep the full-word labels (`user`,
+`workspace, untrusted`).
 
 ### Keyboard shortcuts
 
@@ -549,9 +550,9 @@ shadows only the non-secret files ssh needs — `config`, `known_hosts`, and
 `*.pub` public keys — read-only over it. Creating or copying keys must happen
 outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
 false`. If hiding is requested but cannot apply because a configured writable
-path covers `~/.ssh` or host `HOME` is unusable, Brokk logs a warning at
-startup and shows an `SSH KEY WARNING` card in the trust rail instead of
-silently exposing private keys.
+path covers `~/.ssh` or lies inside it, or host `HOME` is unusable, Brokk logs
+a warning at startup and shows an `SSH KEY WARNING` card in the trust rail
+instead of silently exposing private keys.
 
 ### Keyring forwarding
 

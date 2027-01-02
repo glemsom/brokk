@@ -73,9 +73,9 @@ do not exist inside the bubblewrap sandbox, while `config`, `known_hosts`, and
 because a private key is a credential — possession is identity — and agent
 forwarding is the only path to key material, as a signing oracle that never
 exposes key bytes. `sandbox.hide_ssh_keys` (default `true`) disables it. When
-hiding is requested but cannot apply (a writable path covers `~/.ssh` or host
-`HOME` is unusable), a bypass warning is logged and shown in the trust rail's
-`SSH KEY WARNING` card.
+hiding is requested but cannot apply (a writable path covers `~/.ssh` or lies
+inside it, or host `HOME` is unusable), a bypass warning is logged and shown in
+the trust rail's `SSH KEY WARNING` card.
 
 ## Session layout
 

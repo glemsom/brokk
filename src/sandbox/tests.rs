@@ -1164,6 +1164,97 @@ fn a_writable_path_covering_ssh_reports_and_logs_the_bypass() {
 }
 
 #[test]
+fn a_writable_path_inside_ssh_reports_and_logs_the_bypass() {
+    let fixture = Fixture::new();
+    let home = fixture._tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    let keys = ssh.join("keys");
+    fs::create_dir_all(&keys).unwrap();
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths.push(keys.clone());
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+
+    let (sandbox, log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+            &fixture.host_etc_ssh,
+            Some(&fixture.host_ssh_dir),
+        )
+        .unwrap()
+    });
+
+    // A writable bind inside ~/.ssh would land over the covering tmpfs and
+    // re-expose the keys, so hiding must not claim to be active.
+    assert!(!sandbox.hides_ssh_keys());
+    let warning = sandbox
+        .ssh_key_hiding_warning()
+        .expect("a writable descendant of ~/.ssh must be reported");
+    assert_eq!(warning, &SshKeyHidingWarning::WritablePath(keys.clone()));
+    assert!(warning.to_string().contains(&keys.display().to_string()));
+    assert!(log.contains("SSH key hiding bypassed"), "{log}");
+    assert!(log.contains(&keys.display().to_string()), "{log}");
+
+    let argv = sandbox.argv("true");
+    assert!(
+        !window_contains(&argv, &["--tmpfs", "/home/tester/.ssh"]),
+        "hiding emitted its tmpfs despite the bypass: {argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|arg| arg.contains(SHADOW_SSH_DIR)),
+        "hiding bound its shadow despite the bypass: {argv:?}"
+    );
+    assert!(
+        !sandbox
+            .describe_paths()
+            .contains("private keys are not visible"),
+        "the model-facing sandbox description still promises hidden keys: {}",
+        sandbox.describe_paths()
+    );
+}
+
+#[test]
+fn a_writable_ancestor_of_ssh_reports_and_logs_the_bypass() {
+    let fixture = Fixture::new();
+    let home = fixture._tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths.push(home.clone());
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+
+    let (sandbox, log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+            &fixture.host_etc_ssh,
+            Some(&fixture.host_ssh_dir),
+        )
+        .unwrap()
+    });
+
+    assert!(!sandbox.hides_ssh_keys());
+    assert_eq!(
+        sandbox.ssh_key_hiding_warning(),
+        Some(&SshKeyHidingWarning::WritablePath(home.clone()))
+    );
+    assert!(log.contains("SSH key hiding bypassed"), "{log}");
+    assert!(log.contains(&home.display().to_string()), "{log}");
+}
+
+#[test]
 fn an_unusable_host_home_reports_and_logs_the_bypass() {
     let fixture = Fixture::new();
     let mut host = fixture.host();
@@ -3004,6 +3095,90 @@ async fn real_bwrap_hides_ssh_private_keys() {
     );
     // The host's own directory is untouched: hiding covers the sandbox view.
     assert!(ssh.join("id_ed25519").is_file());
+}
+
+/// End-to-end proof that a writable path inside `~/.ssh` disables the hiding
+/// claim, logs the bypass, and leaves the descendant writable in a real
+/// sandbox instead of silently re-exposing keys under an "active" tmpfs.
+#[tokio::test]
+async fn real_bwrap_descendant_writable_path_disables_ssh_hiding_with_a_warning() {
+    let tmp = real_tempdir();
+    let workspace = tmp.path().join("workspace");
+    let session_tmp = tmp.path().join("session");
+    let scratch = tmp.path().join("scratch");
+    let home = tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    let keys = ssh.join("keys");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&session_tmp).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&keys).unwrap();
+    fs::write(ssh.join("config"), "Host *.test\n").unwrap();
+    fs::write(ssh.join("id_ed25519"), "SECRET KEY\n").unwrap();
+
+    let mut host = HashMap::new();
+    host.insert(
+        OsString::from("PATH"),
+        std::env::var_os("PATH").unwrap_or_default(),
+    );
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+    let config = Config {
+        sandbox: SandboxConfig {
+            extra_writable_paths: vec![keys.clone()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (sandbox, log) = capture_warnings(|| {
+        legacy_build(
+            &config,
+            &workspace,
+            &session_tmp,
+            &scratch,
+            Posture::Bubblewrap,
+            &std::env::current_exe().unwrap(),
+            &host,
+        )
+        .unwrap()
+    });
+    assert!(!sandbox.hides_ssh_keys());
+    assert_eq!(
+        sandbox.ssh_key_hiding_warning(),
+        Some(&SshKeyHidingWarning::WritablePath(keys.clone()))
+    );
+    assert!(log.contains("SSH key hiding bypassed"), "{log}");
+    assert!(log.contains(&keys.display().to_string()), "{log}");
+
+    let script = "echo probe > \"$HOME/.ssh/keys/probe\" && echo descendant-writable";
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sandbox.command(script).output(),
+    )
+    .await
+    {
+        Ok(output) => output.unwrap_or_else(|error| panic!("failed to spawn bwrap: {error}")),
+        Err(_) => panic!("ssh descendant bypass smoke test timed out"),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!(
+            "skipping ssh descendant bypass smoke test: user namespaces unavailable: {stderr}"
+        );
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "ssh descendant bypass smoke failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(stdout.contains("descendant-writable"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(keys.join("probe")).unwrap(),
+        "probe\n",
+        "the descendant writable path did not reach the host"
+    );
 }
 
 #[tokio::test]
